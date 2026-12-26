@@ -23,6 +23,7 @@
 #include "src/godhand/frame_patches.h"
 #include "src/godhand/function_hooks.h"
 #include "src/godhand/menu_touch_controller.h"
+#include "src/godhand/mod_file_layer.h"
 #include "godhand_patches_mobile.h"
 #include "runtime/gs/gs_pcsx2_backend.h"
 #include "runtime/ps2_cd_image.h"
@@ -451,6 +452,29 @@ Java_com_owaissseeee_godhand_NativeBridge_setGameCacheDirectory(
             env->ReleaseStringUTFChars(pathStr, p);
         }
     }
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setModsDirectory(
+    JNIEnv* env, jobject /*thiz*/, jstring modsDirStr, jstring cacheDirStr)
+{
+    std::string modsDir;
+    std::string cacheDir;
+    if (modsDirStr) {
+        const char* p = env->GetStringUTFChars(modsDirStr, nullptr);
+        if (p) {
+            modsDir = p;
+            env->ReleaseStringUTFChars(modsDirStr, p);
+        }
+    }
+    if (cacheDirStr) {
+        const char* p = env->GetStringUTFChars(cacheDirStr, nullptr);
+        if (p) {
+            cacheDir = p;
+            env->ReleaseStringUTFChars(cacheDirStr, p);
+        }
+    }
+    godhand::ModFileLayer::instance().initialize(modsDir, cacheDir);
 }
 
 

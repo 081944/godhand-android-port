@@ -71,6 +71,7 @@ add_library(godhand_android SHARED
     src/godhand/cheats_engine.cpp
     src/godhand/frame_patches.cpp
     src/godhand/freeze_watchdog.cpp
+    src/godhand/mod_file_layer.cpp
     src/godhand/save_state_manager.cpp
     src/godhand/menu_touch_controller.cpp
     ${GODHAND_HOST_SOURCES}

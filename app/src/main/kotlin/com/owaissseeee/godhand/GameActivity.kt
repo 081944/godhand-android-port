@@ -996,7 +996,9 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         NativeBridge.setUltraPotatoMode(ultraPotatoMode)
 
         val cachePath = java.io.File(filesDir, "godhand_cache").absolutePath
+        val modsPath = GhrModManager.prepareModsDirectory(this)
         NativeBridge.setGameCacheDirectory(cachePath)
+        NativeBridge.setModsDirectory(modsPath, cachePath)
 
         try {
             assets.open("patches/uncensor_usa.xdelta").use { stream ->

@@ -339,6 +339,35 @@ namespace
             return false;
         }
 
+        auto existing = g_cdFilesByKey.find(key);
+        if (existing != g_cdFilesByKey.end())
+        {
+            entryOut = existing->second;
+            g_lastCdError = 0;
+            return true;
+        }
+
+        std::filesystem::path virtualPath;
+        if (PS2CdImage::instance().resolveVirtualCdFile(key, virtualPath))
+        {
+            std::error_code vec;
+            const uint64_t vSizeBytes = std::filesystem::file_size(virtualPath, vec);
+            if (!vec)
+            {
+                CdFileEntry entry;
+                entry.hostPath = virtualPath;
+                entry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(vSizeBytes, 0xFFFFFFFFu));
+                entry.baseLbn = g_nextPseudoLbn;
+                entry.sectors = sectorsForBytes(vSizeBytes);
+
+                g_nextPseudoLbn += entry.sectors + 1;
+                g_cdFilesByKey.emplace(key, entry);
+                entryOut = entry;
+                g_lastCdError = 0;
+                return true;
+            }
+        }
+
         if (PS2CdImage::Entry imageEntry{}; PS2CdImage::instance().ensureOpenFromIoPaths() &&
                                             PS2CdImage::instance().find(ps2Path, imageEntry) && !imageEntry.directory)
         {
@@ -346,14 +375,6 @@ namespace
             entryOut.baseLbn = imageEntry.lba;
             entryOut.sizeBytes = static_cast<uint32_t>(imageEntry.size);
             entryOut.sectors = static_cast<uint32_t>((imageEntry.size + kCdSectorSize - 1u) / kCdSectorSize);
-            g_lastCdError = 0;
-            return true;
-        }
-
-        auto existing = g_cdFilesByKey.find(key);
-        if (existing != g_cdFilesByKey.end())
-        {
-            entryOut = existing->second;
             g_lastCdError = 0;
             return true;
         }

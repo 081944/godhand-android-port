@@ -50,6 +50,10 @@ public:
     void applyUncensorAfsOverlay(uint64_t afsOffset, void *destination, size_t size, const std::filesystem::path *afsPathHint = nullptr) const;
     static bool isDataAfsPath(const std::filesystem::path &path);
 
+    void clearVirtualCdFiles();
+    void registerVirtualCdFile(const std::string &normalizedLowerKey, const std::filesystem::path &hostPath);
+    bool resolveVirtualCdFile(const std::string &normalizedLowerKey, std::filesystem::path &outPath) const;
+
 private:
     PS2CdImage() = default;
     bool parseDirectory(uint32_t lba, uint32_t size, const std::string &prefix, int depth);
@@ -69,4 +73,7 @@ private:
     mutable bool m_uncensorDecoded = false;
     std::vector<uint8_t> m_uncensorXdelta;
     mutable std::vector<UncensorSpan> m_uncensorSpans;
+
+    mutable std::mutex m_virtualCdMutex;
+    std::unordered_map<std::string, std::filesystem::path> m_virtualCdFiles;
 };

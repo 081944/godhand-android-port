@@ -6,6 +6,7 @@
 
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "godhand/mod_file_layer.h"
 
 #ifdef PS2_FUNCTION_LOG_TRACKER
 #include "ps2_log.h"
@@ -17,6 +18,11 @@ void BuildPackedAddr_1FFD98_0x1ffd98(uint8_t* __restrict rdram, R5900Context* __
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("BuildPackedAddr_1FFD98_0x1ffd98");
 #endif
+
+    if (godhand::ModFileLayer::instance().tryOverrideFstSize(rdram, ctx)) {
+        ctx->pc = GPR_U32(ctx, 31);
+        return;
+    }
 
 
     // 0x1ffd98: 0x90a30001  lbu         $v1, 0x1($a1)

@@ -761,7 +761,10 @@ namespace godhand
         // Caller holds g_slotMutex.
         void checkHoleLocked(const uint8_t *rdram, const char *when)
         {
-            std::vector<std::pair<uint32_t, uint32_t>> skip{{kSlotDescBegin, kSlotDescEnd}};
+            std::vector<std::pair<uint32_t, uint32_t>> skip{
+                {kSlotDescBegin, kSlotDescEnd},
+                {0x00798040u, 0x00798840u} // ModFileLayer virtual GHR*.MOD strings
+            };
             for (const DllSlot &slot : g_slots)
             {
                 if (!slotInitialized(rdram, slot))

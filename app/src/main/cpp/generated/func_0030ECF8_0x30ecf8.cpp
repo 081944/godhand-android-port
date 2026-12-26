@@ -85,7 +85,8 @@ void func_0030ECF8_0x30ecf8(uint8_t* __restrict rdram, R5900Context* __restrict 
     // 0x30ed3c: 0x24844200  addiu       $a0, $a0, 0x4200
     SET_GPR_S32(ctx, 4, (int32_t)ADD32(GPR_U32(ctx, 4), 16896));
     // 0x30ed40: 0x3c06006b  lui         $a2, 0x6B
-    SET_GPR_S32(ctx, 6, (int32_t)((uint32_t)107 << 16));
+    // Expanded Heap A by +0x080000 (+512 KB -> 0x730000) to fit enlarged modded core_usa.bin (e.g. GHR CN Labels)
+    SET_GPR_S32(ctx, 6, (int32_t)((uint32_t)0x73u << 16));
     // 0x30ed44: 0xc0aa526  jal         func_2A9498
     SET_GPR_U32(ctx, 31, 0x30ED4Cu);
     ctx->in_delay_slot = true;
@@ -101,7 +102,8 @@ label_30ed4c:
     // 0x30ed4c: 0x3c040075  lui         $a0, 0x75
     SET_GPR_S32(ctx, 4, (int32_t)((uint32_t)117 << 16));
     // 0x30ed50: 0x3c0500f5  lui         $a1, 0xF5
-    SET_GPR_S32(ctx, 5, (int32_t)((uint32_t)245 << 16));
+    // Shifted Heap B by +0x080000 (0x00F50000 -> 0x00FD0000)
+    SET_GPR_S32(ctx, 5, (int32_t)((uint32_t)0xFDu << 16));
     // 0x30ed54: 0x24844210  addiu       $a0, $a0, 0x4210
     SET_GPR_S32(ctx, 4, (int32_t)ADD32(GPR_U32(ctx, 4), 16912));
     // 0x30ed58: 0x3c06001c  lui         $a2, 0x1C
@@ -121,7 +123,8 @@ label_30ed64:
     // 0x30ed64: 0x3c040075  lui         $a0, 0x75
     SET_GPR_S32(ctx, 4, (int32_t)((uint32_t)117 << 16));
     // 0x30ed68: 0x3c050111  lui         $a1, 0x111
-    SET_GPR_S32(ctx, 5, (int32_t)((uint32_t)273 << 16));
+    // Shifted Heap D by +0x080000 (0x01110000 -> 0x01190000)
+    SET_GPR_S32(ctx, 5, (int32_t)((uint32_t)0x119u << 16));
     // 0x30ed6c: 0x24844230  addiu       $a0, $a0, 0x4230
     SET_GPR_S32(ctx, 4, (int32_t)ADD32(GPR_U32(ctx, 4), 16944));
     // 0x30ed70: 0x3c06000b  lui         $a2, 0xB
@@ -141,11 +144,13 @@ label_30ed7c:
     // 0x30ed7c: 0x3c100075  lui         $s0, 0x75
     SET_GPR_S32(ctx, 16, (int32_t)((uint32_t)117 << 16));
     // 0x30ed80: 0x3c0600e3  lui         $a2, 0xE3
-    SET_GPR_S32(ctx, 6, (int32_t)((uint32_t)227 << 16));
+    // Reduced Heap C by -0x080000 (0x00E3B000 -> 0x00DBB000, still 13.73 MB)
+    SET_GPR_S32(ctx, 6, (int32_t)((uint32_t)0xDBu << 16));
     // 0x30ed84: 0x26104220  addiu       $s0, $s0, 0x4220
     SET_GPR_S32(ctx, 16, (int32_t)ADD32(GPR_U32(ctx, 16), 16928));
     // 0x30ed88: 0x3c05011c  lui         $a1, 0x11C
-    SET_GPR_S32(ctx, 5, (int32_t)((uint32_t)284 << 16));
+    // Shifted Heap C base by +0x080000 (0x011C0000 -> 0x01240000)
+    SET_GPR_S32(ctx, 5, (int32_t)((uint32_t)0x124u << 16));
     // 0x30ed8c: 0x200202d  daddu       $a0, $s0, $zero
     SET_GPR_U64(ctx, 4, (uint64_t)GPR_U64(ctx, 16) + (uint64_t)GPR_U64(ctx, 0));
     // 0x30ed90: 0x34c6b000  ori         $a2, $a2, 0xB000

@@ -686,3 +686,25 @@ void PS2CdImage::applyUncensorAfsOverlay(uint64_t afsOffset,
         return;
     applyUncensorOverlayInternal(afsOffset, destination, size, nullptr, kUsaDataAfsIsoBase, afsPathHint);
 }
+
+void PS2CdImage::clearVirtualCdFiles()
+{
+    std::lock_guard<std::mutex> lock(m_virtualCdMutex);
+    m_virtualCdFiles.clear();
+}
+
+void PS2CdImage::registerVirtualCdFile(const std::string &normalizedLowerKey, const std::filesystem::path &hostPath)
+{
+    std::lock_guard<std::mutex> lock(m_virtualCdMutex);
+    m_virtualCdFiles[normalizedLowerKey] = hostPath;
+}
+
+bool PS2CdImage::resolveVirtualCdFile(const std::string &normalizedLowerKey, std::filesystem::path &outPath) const
+{
+    std::lock_guard<std::mutex> lock(m_virtualCdMutex);
+    const auto it = m_virtualCdFiles.find(normalizedLowerKey);
+    if (it == m_virtualCdFiles.end())
+        return false;
+    outPath = it->second;
+    return true;
+}

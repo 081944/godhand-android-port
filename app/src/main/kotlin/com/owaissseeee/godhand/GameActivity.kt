@@ -6,6 +6,7 @@ import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PerformanceHintManager
+import android.os.PowerManager
 import android.os.Process
 import android.view.Choreographer
 import android.view.InputDevice
@@ -348,16 +349,38 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
+    @Volatile private var isActivityPaused = false
     private var lastReportedAdpfNanos = -1L
     private var lastAdpfReportTimeNanos = 0L
+    private var adpfTargetNanos = 33_333_333L
+    private var lastThermalPollNanos = 0L
+    private var lastThermalStepNanos = 0L
+    private var lastUserDesiredResIdx = -1
+    private var activeThermalResIdx = -1
+    private var wasThermalAutoEnabled = false
+
+    private fun currentAdpfTargetNanos(): Long {
+        return if (settings.fpsIdx == 1) 16_666_666L else 33_333_333L
+    }
 
     private fun ensureAdpfSession() {
-        if (adpfInitialized || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val target = currentAdpfTargetNanos()
+        if (adpfInitialized) {
+            if (target != adpfTargetNanos && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                adpfTargetNanos = target
+                try {
+                    adpfSession?.updateTargetWorkDuration(target)
+                } catch (_: Throwable) {}
+            }
+            return
+        }
         val tids = NativeBridge.getPerformanceThreadIds()
         if (tids.isNotEmpty()) {
             try {
                 val phm = getSystemService(PerformanceHintManager::class.java)
-                adpfSession = phm?.createHintSession(tids, 33_333_333L)
+                adpfTargetNanos = target
+                adpfSession = phm?.createHintSession(tids, target)
                 adpfInitialized = true
             } catch (_: Throwable) {}
         }
@@ -374,12 +397,12 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private val adpfFrameCallback = object : android.view.Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!isFinishing && !isDestroyed) {
+            if (!isActivityPaused && !isFinishing && !isDestroyed) {
                 try {
                     val allowRumble = settings.vibrationEnabled &&
                         settings.inGameVibrationEnabled &&
                         inGameSettingsDialog == null
-                    val packedState = NativeBridge.pollFrameState(allowRumble)
+                    val packedState = NativeBridge.pollFrameState(allowRumble, frameTimeNanos)
                     // Direct Menu Touch state polling
                     val menuState = (packedState and 0x1FFFFFL).toInt()
                     val screenId = menuState and 0xFFFF
@@ -434,12 +457,14 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
                         hapticController.cancelGameRumble()
                     }
 
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (!isActivityPaused && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         ensureAdpfSession()
                         val duration = ((packedState ushr 37) and 0x3FFFFFFL) * 1000L
                         if (duration > 0L) {
-                            val reported = maxOf(duration, 30_000_000L)
-                            if (reported != lastReportedAdpfNanos || (frameTimeNanos - lastAdpfReportTimeNanos) >= 250_000_000L) {
+                            val reported = duration.coerceIn(1_000_000L, 100_000_000L)
+                            val elapsedNs = frameTimeNanos - lastAdpfReportTimeNanos
+                            if (elapsedNs >= 250_000_000L ||
+                                (elapsedNs >= 100_000_000L && kotlin.math.abs(reported - lastReportedAdpfNanos) >= 2_000_000L)) {
                                 lastReportedAdpfNanos = reported
                                 lastAdpfReportTimeNanos = frameTimeNanos
                                 try {
@@ -448,9 +473,50 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
                             }
                         }
                     }
+
+                    // Opt-in Thermal Auto-Resolution (OFF by default, alters internal resolution only, never 30/60 FPS)
+                    val desiredResIdx = if (!settings.ultraPotatoMode && settings.resolutionIdx == 0) 1 else settings.resolutionIdx
+                    if (desiredResIdx != lastUserDesiredResIdx) {
+                        lastUserDesiredResIdx = desiredResIdx
+                        activeThermalResIdx = desiredResIdx
+                    }
+                    val thermalEnabled = settings.thermalAutoResolution
+                    if (!thermalEnabled) {
+                        if (wasThermalAutoEnabled && activeThermalResIdx != desiredResIdx) {
+                            activeThermalResIdx = desiredResIdx
+                            NativeBridge.setResolutionScale(desiredResIdx)
+                        }
+                        wasThermalAutoEnabled = false
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        wasThermalAutoEnabled = true
+                        if (activeThermalResIdx < 0) {
+                            activeThermalResIdx = desiredResIdx
+                        }
+                        if ((frameTimeNanos - lastThermalPollNanos) >= 10_000_000_000L) {
+                            lastThermalPollNanos = frameTimeNanos
+                            val pm = getSystemService(PowerManager::class.java)
+                            val headroom = try {
+                                pm?.getThermalHeadroom(30) ?: Float.NaN
+                            } catch (_: Throwable) {
+                                Float.NaN
+                            }
+                            if (!headroom.isNaN() && (frameTimeNanos - lastThermalStepNanos) >= 20_000_000_000L) {
+                                val minThermalIdx = if (settings.ultraPotatoMode) 0 else 1
+                                if (headroom >= 0.95f && activeThermalResIdx > minThermalIdx) {
+                                    activeThermalResIdx -= 1
+                                    lastThermalStepNanos = frameTimeNanos
+                                    NativeBridge.setResolutionScale(activeThermalResIdx)
+                                } else if (headroom < 0.80f && activeThermalResIdx < desiredResIdx) {
+                                    activeThermalResIdx += 1
+                                    lastThermalStepNanos = frameTimeNanos
+                                    NativeBridge.setResolutionScale(activeThermalResIdx)
+                                }
+                            }
+                        }
+                    }
                 } catch (_: Throwable) {
                 } finally {
-                    if (!isFinishing && !isDestroyed) {
+                    if (!isActivityPaused && !isFinishing && !isDestroyed) {
                         android.view.Choreographer.getInstance().postFrameCallback(this)
                     }
                 }
@@ -511,6 +577,11 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enforceSixtyHzDisplayMode()
         IsoCacheProcessor(this).ensureResourcesCopied()
+        GodHandCrashHelper.install(this, ":game")
+        try {
+            val extPgo = java.io.File(getExternalFilesDir(null), "pgo").apply { mkdirs() }
+            NativeBridge.setPgoExternalDirectory(extPgo.absolutePath)
+        } catch (_: Throwable) {}
         settings = SettingsRepository(this)
         hapticController = HapticController(this).apply {
             updateConfig(
@@ -656,6 +727,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
                         settings.voiceVolume
                     )
                     NativeBridge.setRouletteTimerDouble(settings.rouletteTimerDouble)
+                    NativeBridge.setAsyncVifQueueLimits(settings.devMaxQueuedJobs, settings.devMaxQueuedGifKb * 1024)
                     if (settings.customTexturesEnabled && settings.customTexturePath.isNotBlank()) {
                         NativeBridge.setCustomTextureDirectory(settings.customTexturePath)
                     } else {
@@ -749,6 +821,9 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         lastGameMotorState = 0
         hapticController.release()
         NativeBridge.setAudioMuted(true)
+        try {
+            NativeBridge.flushShaderCache(true)
+        } catch (_: Throwable) {}
         finish()
         Process.killProcess(Process.myPid())
     }
@@ -871,6 +946,8 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        isActivityPaused = false
+        NativeBridge.setEmulationPaused(false)
         enforceSixtyHzDisplayMode()
         hideSystemUI()
         settings.reload()
@@ -883,15 +960,67 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             settings.sfxVolume,
             settings.voiceVolume
         )
-        android.view.Choreographer.getInstance().postFrameCallback(adpfFrameCallback)
+        val ch = android.view.Choreographer.getInstance()
+        ch.removeFrameCallback(adpfFrameCallback)
+        ch.postFrameCallback(adpfFrameCallback)
+    }
+
+    private fun exportPgoProfileToExternal() {
+        try {
+            val extPgoDir = java.io.File(getExternalFilesDir(null), "pgo").apply { mkdirs() }
+            val profFile = java.io.File(extPgoDir, "godhand_pgo_${Process.myPid()}.profraw")
+            NativeBridge.setPgoExternalDirectory(extPgoDir.absolutePath)
+            NativeBridge.flushPgoProfile(profFile.absolutePath)
+            if (profFile.exists() && profFile.length() > 0L) {
+                var mirrorPath: String? = null
+                try {
+                    val dlDir = java.io.File("/storage/emulated/0/Download/GodHand_PGO")
+                    dlDir.mkdirs()
+                    if (dlDir.exists() && dlDir.canWrite()) {
+                        val dlFile = java.io.File(dlDir, profFile.name)
+                        profFile.copyTo(dlFile, overwrite = true)
+                        mirrorPath = dlFile.absolutePath
+                    }
+                } catch (_: Throwable) {}
+                val sizeKb = profFile.length() / 1024L
+                val msg = if (mirrorPath != null) {
+                    "[PGO] Saved ${profFile.name} (${sizeKb} KB) -> ${profFile.absolutePath} AND $mirrorPath"
+                } else {
+                    "[PGO] Saved ${profFile.name} (${sizeKb} KB) -> ${profFile.absolutePath}"
+                }
+                NativeBridge.logDiagNote(msg)
+            }
+        } catch (_: Throwable) {}
     }
 
     override fun onPause() {
         super.onPause()
+        isActivityPaused = true
         android.view.Choreographer.getInstance().removeFrameCallback(adpfFrameCallback)
         lastGameMotorState = 0
         hapticController.cancelAll()
         NativeBridge.setAudioMuted(true)
+        NativeBridge.setEmulationPaused(true)
+        try {
+            NativeBridge.flushShaderCache(false)
+        } catch (_: Throwable) {}
+        exportPgoProfileToExternal()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        NativeBridge.onTrimMemory(level)
+    }
+
+    private fun closeAdpfSession() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                adpfSession?.close()
+            } catch (_: Throwable) {}
+        }
+        adpfSession = null
+        adpfInitialized = false
+        adpfTargetNanos = 0L
     }
 
     override fun onStop() {
@@ -899,6 +1028,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         lastGameMotorState = 0
         hapticController.cancelAll()
         NativeBridge.setAudioMuted(true)
+        closeAdpfSession()
     }
 
     override fun onDestroy() {
@@ -907,6 +1037,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         lastGameMotorState = 0
         hapticController.release()
         NativeBridge.setAudioMuted(true)
+        closeAdpfSession()
         if (isFinishing) {
             Process.killProcess(Process.myPid())
         }
@@ -994,6 +1125,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         val hudLayoutIdx = intent.getIntExtra("hudLayoutIdx", settings.hudLayoutIdx)
         NativeBridge.setHudLayout(hudLayoutIdx)
         NativeBridge.setUltraPotatoMode(ultraPotatoMode)
+        settings.syncGraphicsOptionsToNative()
 
         val cachePath = java.io.File(filesDir, "godhand_cache").absolutePath
         val modsPath = GhrModManager.prepareModsDirectory(this)
@@ -1016,7 +1148,12 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         )
         NativeBridge.setAudioConfig(settings.audioSchedulingIdx, settings.audioBufferSizeIdx)
         NativeBridge.setSpikeLoggingEnabled(settings.perfSpikeLoggingEnabled)
+        try {
+            NativeBridge.setDeepProfilerMissingVuDir(DeepProfilerExporter.getMissingVuDumpDir(this).absolutePath)
+            NativeBridge.setDeepProfilerEnabled(settings.deepProfilerEnabled, settings.deepProfilerFlags())
+        } catch (_: Throwable) {}
         NativeBridge.setRouletteTimerDouble(settings.rouletteTimerDouble)
+        NativeBridge.setAsyncVifQueueLimits(settings.devMaxQueuedJobs, settings.devMaxQueuedGifKb * 1024)
         if (settings.customTexturesEnabled && settings.customTexturePath.isNotBlank()) {
             NativeBridge.setCustomTextureDirectory(settings.customTexturePath)
         } else {
@@ -1042,17 +1179,10 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
                 cmdBuilder.append("echo 0 > /proc/gpufreq/gpufreq_opp_freq 2>/dev/null; ")
                 cmdBuilder.append("echo " + android.os.Process.myPid() + " > /dev/cpuset/top-app/tasks 2>/dev/null; ")
 
-                if (tids.isNotEmpty()) {
-                    if (tids.size > 0 && tids[0] > 0) cmdBuilder.append("taskset -p 8 " + tids[0] + " 2>/dev/null; ")
-                    if (tids.size > 1 && tids[1] > 0) cmdBuilder.append("taskset -p 4 " + tids[1] + " 2>/dev/null; ")
-                    if (tids.size > 2 && tids[2] > 0) cmdBuilder.append("taskset -p 2 " + tids[2] + " 2>/dev/null; ")
-                    if (tids.size > 3 && tids[3] > 0) cmdBuilder.append("taskset -p 1 " + tids[3] + " 2>/dev/null; ")
-                    if (tids.size > 4 && tids[4] > 0) cmdBuilder.append("taskset -p f0 " + tids[4] + " 2>/dev/null; ")
-                }
-
                 val p = Runtime.getRuntime().exec(arrayOf(suPath, "-c", cmdBuilder.toString()))
                 p.waitFor()
-                android.util.Log.i("GodHandAffinity", "Root performance governor, PPM bypass & thread affinity locked via " + suPath + " (threads: " + tids.size + ")")
+                NativeBridge.reassertThreadAffinities()
+                android.util.Log.i("GodHandAffinity", "Root performance governor, PPM bypass & topology-aware thread affinity locked via " + suPath + " (threads: " + tids.size + ")")
             } catch (e: Exception) {
                 android.util.Log.w("GodHandAffinity", "Root affinity enforcement skipped: " + e.message)
             }

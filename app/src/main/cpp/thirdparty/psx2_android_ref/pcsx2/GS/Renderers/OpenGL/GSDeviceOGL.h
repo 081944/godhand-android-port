@@ -152,6 +152,9 @@ private:
 
 	std::unique_ptr<GLContext> m_gl_context;
 	bool m_is_gles = false;
+	bool m_is_mali = false;
+	bool m_has_clip_control = false;
+	bool m_has_buffer_storage = false;
 
 	struct
 	{

@@ -1,6 +1,10 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_vu1_hooks.h"
+#include "runtime/deep_profiler.h"
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <cstdlib>
@@ -156,6 +160,18 @@ namespace
     template <uint32_t Vl, uint32_t Components, bool ZeroExtend, uint32_t Mode>
     void unpackFast(uint8_t *vuData, uint32_t vuAddr, const uint8_t *src, uint32_t count, uint32_t cl, uint32_t wl, uint32_t *row)
     {
+        if constexpr (Vl == 0u && Components == 4u && Mode == 0u)
+        {
+            if (cl == wl && count <= 0x400u)
+            {
+                const uint32_t baseVec = vuAddr & 0x3FFu;
+                const uint32_t first = std::min(count, 0x400u - baseVec);
+                std::memcpy(vuData + baseVec * 16u, src, first * 16u);
+                if (first < count)
+                    std::memcpy(vuData, src + first * 16u, (count - first) * 16u);
+                return;
+            }
+        }
         if (!simdUnpackEnabled())
         {
             unpackScalarFast<Vl, Components, ZeroExtend, Mode>(vuData, vuAddr, src, count, cl, wl, row);
@@ -540,7 +556,146 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
         pos += 4;
+        if (!vif1Command(cmd, data, pos, sizeBytes))
+            break;
+    }
+}
 
+void PS2Memory::processVIF1Listed(const uint8_t *data, uint32_t sizeBytes, const ps2x::listed::Segments &listed)
+{
+    // processVIF1Data keeps its state in members (vif1_regs, the PATH2 image left over), so calls cut where one VIF
+    // command ends and the next begins are one stream; build 1's shadow found every listed packet's commands on its own
+    // edges (K's 36 replays, Nov 24). Each packet runs command by command from its pieces (runListedPacket): nothing is
+    // copied (the VIF executor, Nov 25; before it the VU thread gathered every multi-piece packet).
+    uint32_t pos = 0u;
+    for (const ps2x::listed::Segment &s : listed.segments)
+    {
+        if (!s.live)
+            continue; // a shadow packet: its bytes are in data
+        const uint32_t at = s.start < sizeBytes ? s.start : sizeBytes;
+        if (at > pos)
+        {
+            processVIF1Data(data + pos, at - pos);
+            pos = at;
+        }
+        if (s.record != 0u && s.closed && m_vif1PendingPath2ImageQwc == 0u)
+            if (const ps2x::listed::Replace replace = ps2x::listed::g_replace.load(std::memory_order_acquire))
+                if (replace(*this, s.record))
+                {
+                    vif1_regs.code = 0x50000017u;
+                    vif1_regs.num = 0u;
+                    continue;
+                }
+        runListedPacket(listed, s.pieceBegin, s.pieceEnd);
+    }
+    if (sizeBytes > pos)
+        processVIF1Data(data + pos, sizeBytes - pos);
+}
+
+uint32_t PS2Memory::vif1PayloadBytes(uint32_t cmd) const
+{
+    // vif1Command's own sizes (a VIFcode's bytes after it)
+    const uint8_t opcode = (cmd >> 24) & 0x7F;
+    const uint16_t imm = cmd & 0xFFFF;
+    const uint8_t num = (cmd >> 16) & 0xFF;
+    if (opcode == VIF_STMASK)
+        return 4u;
+    if (opcode == VIF_STROW || opcode == VIF_STCOL)
+        return 16u;
+    if (opcode == VIF_MPG)
+        return ((num == 0u) ? 256u : static_cast<uint32_t>(num)) * 8u;
+    if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
+        return (imm == 0u ? 65536u : static_cast<uint32_t>(imm)) * 16u;
+    if ((opcode & 0x60) != 0x60)
+        return 0u;
+    const uint8_t vn = (opcode >> 2) & 0x3, vl = opcode & 0x3;
+    const int components = vn + 1;
+    int bitsPerComponent = 32;
+    switch (vl)
+    {
+    case 0:
+        bitsPerComponent = 32;
+        break;
+    case 1:
+        bitsPerComponent = 16;
+        break;
+    case 2:
+        bitsPerComponent = 8;
+        break;
+    case 3:
+        bitsPerComponent = (vn == 3) ? 4 : 16;
+        break;
+    default:
+        break;
+    }
+    const int bitsPerVector = (vl == 3 && vn == 3) ? 16 : (components * bitsPerComponent);
+    const uint32_t bytesPerVector = static_cast<uint32_t>((bitsPerVector + 7) / 8);
+    const uint32_t writeVectorCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
+    uint32_t cl = vif1_regs.cycle & 0xFFu;
+    uint32_t wl = (vif1_regs.cycle >> 8) & 0xFFu;
+    if (cl == 0u)
+        cl = 1u;
+    if (wl == 0u)
+        wl = 1u;
+    uint32_t sourceVectorCount = writeVectorCount;
+    if (cl < wl)
+    {
+        uint32_t remainder = writeVectorCount % wl;
+        if (remainder > cl)
+            remainder = cl;
+        sourceVectorCount = (writeVectorCount / wl) * cl + remainder;
+    }
+    return (sourceVectorCount * bytesPerVector + 3) & ~3u;
+}
+
+void PS2Memory::runListedPacket(const ps2x::listed::Segments &listed, uint32_t pieceBegin, uint32_t pieceEnd)
+{
+    for (uint32_t i = pieceBegin; i < pieceEnd; ++i)
+    {
+        const uint8_t *d = listed.pieces[i].src;
+        uint32_t n = listed.pieces[i].len, pos = 0u;
+        while (pos + 4u <= n)
+        {
+            uint32_t cmd;
+            std::memcpy(&cmd, d + pos, 4);
+            const uint32_t need = vif1PayloadBytes(cmd);
+            if (need <= n - pos - 4u)
+            {
+                pos += 4u;
+                if (!vif1Command(cmd, d, pos, n))
+                    return; // (not reached: the payload fits)
+                continue;
+            }
+            if (pos + 4u == n && i + 1u < pieceEnd && need <= listed.pieces[i + 1u].len)
+            {
+                // the VIFcode ends this piece (a DMA tag's upper half); its payload is the next piece's first bytes
+                ++i;
+                d = listed.pieces[i].src;
+                n = listed.pieces[i].len;
+                pos = 0u;
+                if (!vif1Command(cmd, d, pos, n))
+                    return;
+                continue;
+            }
+            break; // split otherwise: gather the rest
+        }
+        if (pos == n)
+            continue;
+        if (i + 1u == pieceEnd && pos + 4u > n)
+            return; // fewer than 4 bytes at the packet's end: the stream drops them too
+        // the rest of the packet from this command on, gathered (processVIF1Data continues the stream exactly)
+        ps2x::listed::executorGathers.fetch_add(1u, std::memory_order_relaxed);
+        static thread_local std::vector<uint8_t> rest;
+        rest.assign(d + pos, d + n);
+        for (uint32_t k = i + 1u; k < pieceEnd; ++k)
+            rest.insert(rest.end(), listed.pieces[k].src, listed.pieces[k].src + listed.pieces[k].len);
+        processVIF1Data(rest.data(), static_cast<uint32_t>(rest.size()));
+        return;
+    }
+}
+
+bool PS2Memory::vif1Command(uint32_t cmd, const uint8_t *data, uint32_t &pos, uint32_t sizeBytes)
+{
         uint8_t opcode = (cmd >> 24) & 0x7F;
         uint16_t imm = cmd & 0xFFFF;
         uint8_t num = (cmd >> 16) & 0xFF;
@@ -554,12 +709,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
         if (opcode == VIF_NOP)
         {
-            continue;
+            return true;
         }
         else if (opcode == VIF_STCYCL)
         {
             vif1_regs.cycle = imm;
-            continue;
+            return true;
         }
         else if (opcode == VIF_OFFSET)
         {
@@ -568,24 +723,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             vif1_regs.ofst = imm & 0x3FFu;
             vif1_regs.tops = vif1_regs.base & 0x3FFu;
             vif1_regs.stat &= ~(1u << 7); // clear DBF
-            continue;
+            return true;
         }
         else if (opcode == VIF_BASE)
         {
             // BASE only updates the base register. TOPS changes on OFFSET/MSCAL.
             vif1_regs.base = imm & 0x3FFu;
-            continue;
+            return true;
         }
         else if (opcode == VIF_ITOP)
         {
             // ITOP VIFcode writes pending ITOPS; VU XITOP observes it after MSCAL/MSCNT.
             vif1_regs.itops = imm & 0x3FFu;
-            continue;
+            return true;
         }
         else if (opcode == VIF_STMOD)
         {
             vif1_regs.mode = imm & 3u;
-            continue;
+            return true;
         }
         else if (opcode == VIF_MSKPATH3)
         {
@@ -594,21 +749,38 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             m_path3Masked = (imm & 0x8000u) != 0u;
             if (wasMasked && !m_path3Masked)
                 flushMaskedPath3Packets();
-            continue;
+            return true;
         }
         else if (opcode == VIF_MARK)
         {
             vif1_regs.mark = imm;
             vif1_regs.stat |= (1u << 6); // MRK
-            continue;
+            return true;
         }
         else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
         {
-            continue;
+            if (godhand::deepprof::active())
+                godhand::deepprof::recordVifOp(1u, 16u, false, 0u);
+            return true;
         }
         else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF)
         {
+            if (godhand::deepprof::active())
+                godhand::deepprof::recordVifOp(2u, 16u, false, 0u);
             uint32_t startPC = (uint32_t)imm * 8u;
+            if (__builtin_expect(startPC >= PS2_VU1_CODE_SIZE, 0))
+            {
+                static std::atomic<uint32_t> s_badMscalLogs{0u};
+                const uint32_t n = s_badMscalLogs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (n <= 16u)
+                {
+                    std::fprintf(stderr,
+                                 "[vif1] out-of-range %s startPC=0x%x (imm=0x%x, pos=%u/%u, top=%u, itop=%u, cmd=0x%08x)\n",
+                                 opcode == VIF_MSCAL ? "MSCAL" : "MSCALF",
+                                 startPC, static_cast<unsigned>(imm), pos, sizeBytes,
+                                 vif1_regs.tops & 0x3FFu, vif1_regs.itops & 0x3FFu, cmd);
+                }
+            }
 
             const uint32_t runTop = vif1_regs.tops & 0x3FFu;
             const uint32_t runItop = vif1_regs.itops & 0x3FFu;
@@ -624,10 +796,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (m_vu1MscalCallback)
                 m_vu1MscalCallback(startPC, runTop, runItop);
-            continue;
+            return true;
         }
         else if (opcode == VIF_MSCNT)
         {
+            if (godhand::deepprof::active())
+                godhand::deepprof::recordVifOp(3u, 16u, false, 0u);
             const uint32_t runTop = vif1_regs.tops & 0x3FFu;
             const uint32_t runItop = vif1_regs.itops & 0x3FFu;
             vif1_regs.top = runTop;
@@ -642,33 +816,33 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (m_vu1MscntCallback)
                 m_vu1MscntCallback(runTop, runItop);
-            continue;
+            return true;
         }
         else if (opcode == VIF_STMASK)
         {
             if (pos + 4 > sizeBytes)
-                break;
+                return false;
             uint32_t maskValue = 0;
             std::memcpy(&maskValue, data + pos, sizeof(maskValue));
             vif1_regs.mask = maskValue;
             pos += 4;
-            continue;
+            return true;
         }
         else if (opcode == VIF_STROW)
         {
             if (pos + 16 > sizeBytes)
-                break;
+                return false;
             std::memcpy(vif1_regs.row, data + pos, 16);
             pos += 16;
-            continue;
+            return true;
         }
         else if (opcode == VIF_STCOL)
         {
             if (pos + 16 > sizeBytes)
-                break;
+                return false;
             std::memcpy(vif1_regs.col, data + pos, 16);
             pos += 16;
-            continue;
+            return true;
         }
         else if (opcode == VIF_MPG)
         {
@@ -684,12 +858,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 {
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                     markVU1CodeModified();
+                    ps2x::vu1hooks::runUploadHook(m_vu1Code, PS2_VU1_CODE_SIZE, destAddr, copyBytes);
                 }
             }
             pos += mpgBytes;
             if (pos > sizeBytes)
-                break;
-            continue;
+                return false;
+            return true;
         }
         else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
         {
@@ -703,6 +878,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (qwCount > 0)
             {
+                if (godhand::deepprof::active())
+                    godhand::deepprof::recordVifOp(4u, 16u, false, qwCount * 16u);
                 const bool directHl = (opcode == VIF_DIRECTHL);
                 uint32_t imageQw = 0u;
                 if (m_vif1PendingPath2ImageQwc != 0u)
@@ -745,9 +922,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (truncated)
             {
                 pos = sizeBytes;
-                break;
+                return false;
             }
-            continue;
+            return true;
         }
         else if ((opcode & 0x60) == 0x60)
         {
@@ -823,7 +1000,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 else if (vl != 3u && tryUnpackFast(m_vu1Data, vuAddr, srcBase, writeVectorCount, vl, static_cast<uint32_t>(components), zeroExtend,
                                                    add ? mode : 0u, cl, wl, vif1_regs.row))
                 {
+                    if (godhand::deepprof::active())
+                        godhand::deepprof::recordVifOp(5u, (vl << 2) | (static_cast<uint32_t>(components - 1) & 3u), true, writeVectorCount * bytesPerVector);
                     firstWrite = writeVectorCount;
+                }
+                else if (godhand::deepprof::active())
+                {
+                    godhand::deepprof::recordVifOp(6u, (vl << 2) | (static_cast<uint32_t>(components - 1) & 3u), false, writeVectorCount * bytesPerVector);
                 }
                 for (uint32_t writeIndex = firstWrite; writeIndex < writeVectorCount; ++writeIndex)
                 {
@@ -1100,12 +1283,11 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             pos += totalBytes;
 
             if (pos > sizeBytes)
-                break;
-            continue;
+                return false;
+            return true;
         }
         else
         {
-            continue;
+            return true;
         }
-    }
 }

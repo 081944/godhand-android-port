@@ -1,19 +1,42 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/performance_profiler.h"
+#include "runtime/deep_profiler.h"
 
 // Global lock-free telemetry primitives for the spike detector
 std::atomic<uint32_t> g_perfLastActiveGuestPc{0u};
+std::atomic<uint32_t> g_perfLastSchedulerPc{0u};
+std::atomic<int32_t> g_perfCurrentEeThreadId{0};
 std::atomic<uint64_t> g_perfAccumEeIdleCycles{0u};
 std::atomic<float> g_perfLastEeWorkMs{0.0f};
 std::atomic<float> g_perfLastEeIdleMs{0.0f};
 std::atomic<int64_t> g_perfFrameStartNs{0};
+std::atomic<uint64_t> g_perfHostWaitNs{0u};
 std::atomic<bool> g_perfSpikeLoggingEnabled{false};
+std::atomic<bool> g_perfEmulationPaused{false};
+std::atomic<bool> g_perfEeResetAfterPause{false};
+
+namespace
+{
+    std::mutex g_emulationPauseMutex;
+    std::condition_variable g_emulationPauseCv;
+}
+
+extern "C" void godhand_set_emulation_paused(bool paused)
+{
+    g_perfEmulationPaused.store(paused, std::memory_order_release);
+    g_perfEeResetAfterPause.store(true, std::memory_order_release);
+    if (!paused)
+        g_emulationPauseCv.notify_all();
+}
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_async_vif.h"
+#include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/ps2_pnach.h"
 #include "GuestKernelMemory.h"
+
+extern "C" uint32_t ps2_async_vif_get_queue_depth();
 
 // Defined in ps2_memory.cpp: latches bits in INTC_STAT (W1C register).
 void ps2xRaiseIntcStat(uint32_t bits) noexcept;
@@ -132,7 +155,8 @@ namespace
             return (value && *value ? std::atof(value) : 7.0) * 1e6;
         }();
         const int64_t kTargetPhaseNs = static_cast<int64_t>(kTargetPhase60Ns * static_cast<double>(periodNs) / static_cast<double>(kEmulatedFieldNs));
-        constexpr int64_t kMaxStepNs = 250000;
+        // Cap per-field slew to <= 0.5% of host refresh (never > 250 us) so phase lock is invisible on 60/120 Hz.
+        const int64_t kMaxStepNs = std::min<int64_t>(250000, std::max<int64_t>(1, periodNs / 200));
         int64_t phase = std::chrono::duration_cast<std::chrono::nanoseconds>(target - lastVblank).count() % periodNs;
         if (phase < 0)
             phase += periodNs;
@@ -402,6 +426,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_rdram = rdram;
     m_readyQueues = {};
     m_threads.clear();
+    m_threadLookup.fill(nullptr);
     m_semaphores.clear();
     m_eventFlags.clear();
     m_alarms.clear();
@@ -427,12 +452,14 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_timeSliceExpired = false;
     m_insideInterrupt = false;
     m_deferTransfers = false;
-    m_transferPending = false;
+    setTransferPending(false);
+    setUnwinding(false);
     m_pendingEeTimerInterrupts = 0u;
     m_gsInterruptLatched = 0u;
     m_eeCycle = 0u;
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
+    setStopDispatchFlag(false);
     m_checkpointPending.store(false, std::memory_order_release);
     m_debugPublishCountdown = 0u;
     {
@@ -464,7 +491,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.initialPriority = 0;
     main.currentPriority = 0;
     main.status = EeThreadStatus::Ready;
-    m_threads.emplace(main.id, std::move(main));
+    m_threadLookup[kMainThreadId] = &m_threads.emplace(main.id, std::move(main)).first->second;
     m_readyQueues[0].push_back(kMainThreadId);
     scheduleEvent(m_eeCycle + vblankPeriodCycles(),
                   std::chrono::steady_clock::now() + vblankPeriod(),
@@ -511,6 +538,24 @@ void EeScheduler::run()
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
+        if (__builtin_expect(g_perfEmulationPaused.load(std::memory_order_acquire), 0))
+        {
+            {
+                std::unique_lock pauseLock(g_emulationPauseMutex);
+                while (g_perfEmulationPaused.load(std::memory_order_acquire) &&
+                       !m_stopRequested.load(std::memory_order_acquire))
+                {
+                    g_emulationPauseCv.wait_for(pauseLock, std::chrono::milliseconds(100));
+                }
+            }
+            g_perfEeResetAfterPause.store(true, std::memory_order_release);
+            m_pacingRefTime = {};
+            {
+                std::lock_guard eventLock(m_eventMutex);
+                updateNextDeadline();
+            }
+            continue;
+        }
         try
         {
             if (g_loopStats.enabled)
@@ -538,6 +583,7 @@ void EeScheduler::run()
 
         if (m_currentThreadId == 0)
         {
+            g_perfCurrentEeThreadId.store(0, std::memory_order_relaxed);
             GuestThread *next = selectReady();
             if (!next && m_pendingInvocations.empty())
             {
@@ -699,32 +745,47 @@ void EeScheduler::run()
             continue;
         }
 
+        const int dispatchedTid = m_currentThreadId;
+        const uint32_t dispatchedPc = context.pc;
         try
         {
             ++g_loopStats.calls;
             ++g_guestDispatches;
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
-            m_unwinding = false;
+            g_perfCurrentEeThreadId.store(dispatchedTid, std::memory_order_relaxed);
+            g_perfLastSchedulerPc.store(dispatchedPc, std::memory_order_relaxed);
+            setUnwinding(false);
             loadSharedVu0Random(context);
             function(m_rdram, &context, &m_runtime);
-            saveSharedVu0Random(context);
+            if (thread(dispatchedTid) != nullptr)
+            {
+                saveSharedVu0Random(context);
+                if (__builtin_expect(context.pc == dispatchedPc && !m_runtime.hasFunction(dispatchedPc), 0))
+                {
+                    accountCycles(65536u);
+                    m_timeSliceExpired = true;
+                }
+            }
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
-            m_transferPending = false;
+            setTransferPending(false);
         }
         catch (const EeDispatcherTransfer &)
         {
             ++g_loopStats.transfers;
-            saveSharedVu0Random(context);
+            if (thread(dispatchedTid) != nullptr)
+            {
+                saveSharedVu0Random(context);
+            }
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
-            m_transferPending = false;
+            setTransferPending(false);
         }
         catch (...)
         {
             m_guestExecuting.store(false, std::memory_order_release);
-            m_transferPending = false;
+            setTransferPending(false);
             m_running.store(false, std::memory_order_release);
             publishSnapshotNow();
             throw;
@@ -747,7 +808,8 @@ void EeScheduler::run()
                 // has passed, satisfy the wait immediately to lock framerate at 28-30 FPS instead of dropping to 15 FPS!
                 const int64_t frameStartNs = g_perfFrameStartNs.load(std::memory_order_relaxed);
                 const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                const float elapsedCurFrameMs = (frameStartNs > 0 && nowNs > frameStartNs) ? static_cast<float>(nowNs - frameStartNs) * 1e-6f : 0.0f;
+                const int64_t hostWaitNs = static_cast<int64_t>(g_perfHostWaitNs.load(std::memory_order_relaxed));
+                const float elapsedCurFrameMs = (frameStartNs > 0 && nowNs > frameStartNs) ? std::max(0.0f, static_cast<float>(nowNs - frameStartNs - hostWaitNs) * 1e-6f) : 0.0f;
                 if (curVb >= 1u && curVb < reqVb && (elapsedCurFrameMs >= 27.5f || g_perfLastEeWorkMs.load(std::memory_order_relaxed) >= 27.5f))
                 {
                     *reinterpret_cast<uint32_t*>(m_rdram + 0x00753D80u) = reqVb;
@@ -756,6 +818,10 @@ void EeScheduler::run()
                 {
                     skipIdleCycles();
                 }
+            }
+            else if (currentPc >= 0x003B0170u && currentPc <= 0x003B0188u)
+            {
+                skipIdleCycles();
             }
         }
 
@@ -775,7 +841,7 @@ void EeScheduler::run()
             ++g_loopStats.transfers;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
-            m_transferPending = false;
+            setTransferPending(false);
         }
     }
 
@@ -788,6 +854,7 @@ void EeScheduler::run()
 void EeScheduler::requestStop()
 {
     m_stopRequested.store(true, std::memory_order_release);
+    setStopDispatchFlag(true);
     m_checkpointPending.store(true, std::memory_order_release);
     g_ps2xEeDeferBudget.store(0u, std::memory_order_relaxed);
     m_eventCv.notify_all();
@@ -843,7 +910,9 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         if (const GuestThread *running = currentThread())
         {
+            g_perfCurrentEeThreadId.store(m_currentThreadId, std::memory_order_relaxed);
             const uint32_t pc = running->activeContext().pc;
+            g_perfLastSchedulerPc.store(pc, std::memory_order_relaxed);
             if (((pc >= 0x0030ADD8u && pc <= 0x0030ADECu) || pc == 0x002B4BC0u ||
                  (pc >= 0x0030AD98u && pc <= 0x0030ADACu)))
             {
@@ -851,7 +920,8 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
                 uint32_t curVb = *reinterpret_cast<const uint32_t*>(m_rdram + 0x00753D80u);
                 const int64_t frameStartNs = g_perfFrameStartNs.load(std::memory_order_relaxed);
                 const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                const float elapsedCurFrameMs = (frameStartNs > 0 && nowNs > frameStartNs) ? static_cast<float>(nowNs - frameStartNs) * 1e-6f : 0.0f;
+                const int64_t hostWaitNs = static_cast<int64_t>(g_perfHostWaitNs.load(std::memory_order_relaxed));
+                const float elapsedCurFrameMs = (frameStartNs > 0 && nowNs > frameStartNs) ? std::max(0.0f, static_cast<float>(nowNs - frameStartNs - hostWaitNs) * 1e-6f) : 0.0f;
                 if (curVb >= 1u && curVb < reqVb && (elapsedCurFrameMs >= 27.5f || g_perfLastEeWorkMs.load(std::memory_order_relaxed) >= 27.5f))
                 {
                     *reinterpret_cast<uint32_t*>(m_rdram + 0x00753D80u) = reqVb;
@@ -860,6 +930,10 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
                 {
                     skipIdleCycles();
                 }
+            }
+            else if (pc >= 0x003B0170u && pc <= 0x003B0188u)
+            {
+                skipIdleCycles();
             }
             else
             {
@@ -876,7 +950,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         if (m_checkpointPending.load(std::memory_order_acquire) ||
             m_stopRequested.load(std::memory_order_acquire))
         {
-            m_unwinding = true;
+            setUnwinding(true);
             return true;
         }
 
@@ -884,7 +958,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
         {
             m_checkpointPending.store(true, std::memory_order_release);
-            m_unwinding = true;
+            setUnwinding(true);
             return true;
         }
 
@@ -898,7 +972,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         {
             m_rescheduleRequested = true;
             m_timeSliceExpired = true;
-            m_unwinding = true;
+            setUnwinding(true);
             return true;
         }
 
@@ -1073,6 +1147,8 @@ uint64_t EeScheduler::skipIdleCycles() noexcept
     if (skipped > 0u)
     {
         g_perfAccumEeIdleCycles.fetch_add(skipped, std::memory_order_relaxed);
+        if (godhand::deepprof::active())
+            godhand::deepprof::recordEeIdleSkip(skipped);
     }
     return skipped;
 }
@@ -1124,7 +1200,11 @@ int EeScheduler::createThread(const EeThreadCreateParams &params)
     thread.initialPriority = params.priority;
     thread.currentPriority = params.priority;
     thread.status = EeThreadStatus::Dormant;
-    m_threads.emplace(id, std::move(thread));
+    GuestThread &stored = m_threads.emplace(id, std::move(thread)).first->second;
+    if (id > 0 && id <= kLastThreadId)
+    {
+        m_threadLookup[static_cast<size_t>(id)] = &stored;
+    }
     publishSnapshot();
     return id;
 }
@@ -1149,6 +1229,10 @@ int EeScheduler::deleteThread(int id, uint32_t &ownedStack)
     if (it->second.ownsStack)
     {
         ownedStack = it->second.stack;
+    }
+    if (id > 0 && id <= kLastThreadId)
+    {
+        m_threadLookup[static_cast<size_t>(id)] = nullptr;
     }
     m_threads.erase(it);
     publishSnapshot();
@@ -1198,6 +1282,10 @@ int EeScheduler::startThread(int id, uint32_t arg, const R5900Context &caller, b
     m_currentThreadId = 0;
     if (deleteThreadRecord && id != kMainThreadId)
     {
+        if (id > 0 && id <= kLastThreadId)
+        {
+            m_threadLookup[static_cast<size_t>(id)] = nullptr;
+        }
         m_threads.erase(id);
     }
     if (ownedStack != 0u)
@@ -1436,6 +1524,31 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
     GuestThread *self = currentThread();
     if (self && self->currentPriority == priority)
     {
+        static uint32_t s_lastEmptyRotatePc = 0u;
+        static uint32_t s_emptyRotateStreak = 0u;
+        bool anyOtherReady = false;
+        for (int p = 0; p < kPriorityCount; ++p)
+        {
+            if (!m_readyQueues[static_cast<size_t>(p)].empty())
+            {
+                anyOtherReady = true;
+                break;
+            }
+        }
+        if (!anyOtherReady && !m_insideInterrupt)
+        {
+            const uint32_t pc = self->activeContext().pc;
+            s_emptyRotateStreak = (pc == s_lastEmptyRotatePc) ? (s_emptyRotateStreak + 1u) : 1u;
+            s_lastEmptyRotatePc = pc;
+            if (s_emptyRotateStreak >= 4u)
+            {
+                skipIdleCycles();
+            }
+        }
+        else
+        {
+            s_emptyRotateStreak = 0u;
+        }
         enqueueReady(*self);
         m_currentThreadId = 0;
         m_rescheduleRequested = true;
@@ -2224,14 +2337,34 @@ void EeScheduler::completeExternalWait(uint32_t type, uint64_t token, int result
     throw EeDispatcherTransfer{};
 }
 
+void EeScheduler::rebuildThreadLookup() noexcept
+{
+    m_threadLookup.fill(nullptr);
+    for (auto &[id, candidate] : m_threads)
+    {
+        if (id > 0 && id <= kLastThreadId)
+        {
+            m_threadLookup[static_cast<size_t>(id)] = &candidate;
+        }
+    }
+}
+
 GuestThread *EeScheduler::thread(int id)
 {
+    if (__builtin_expect(id > 0 && id <= kLastThreadId, 1))
+    {
+        return m_threadLookup[static_cast<size_t>(id)];
+    }
     auto it = m_threads.find(id);
     return it == m_threads.end() ? nullptr : &it->second;
 }
 
 const GuestThread *EeScheduler::thread(int id) const
 {
+    if (__builtin_expect(id > 0 && id <= kLastThreadId, 1))
+    {
+        return m_threadLookup[static_cast<size_t>(id)];
+    }
     auto it = m_threads.find(id);
     return it == m_threads.end() ? nullptr : &it->second;
 }
@@ -2322,9 +2455,19 @@ void EeScheduler::publishSnapshot()
 void EeScheduler::publishSnapshotNow()
 {
 #if defined(__ANDROID__)
-    m_snapshotDirty = false;
-    return;
-#else
+    // Rate-limit snapshot generation on Android so normal gameplay pays zero mutex/copy overhead,
+    // while GH_Watchdog still gets thread states and wait reasons within <= 500 ms during any stall.
+    static int64_t s_lastPublishNs = 0;
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    if (m_running.load(std::memory_order_relaxed) && (nowNs - s_lastPublishNs) < 500000000LL)
+    {
+        m_snapshotDirty = false;
+        return;
+    }
+    s_lastPublishNs = nowNs;
+#endif
     m_snapshotDirty = false;
     EeKernelSnapshot next{};
     next.sequence = ++m_snapshotSequence;
@@ -2387,7 +2530,6 @@ void EeScheduler::publishSnapshotNow()
         std::lock_guard lock(m_snapshotMutex);
         m_snapshot = std::move(next);
     }
-#endif
 }
 
 void EeScheduler::assertExecutor() const
@@ -2546,7 +2688,7 @@ void EeScheduler::requestTransfer()
 {
     if (m_deferTransfers)
     {
-        m_transferPending = true;
+        setTransferPending(true);
         return;
     }
     throw EeDispatcherTransfer{};
@@ -2666,12 +2808,30 @@ void EeScheduler::processDueDeadlines()
             // MTVU timing model (asyncvif::vblankWaitEnabled): the vblank waits for the VU/GIF workers. An interrupt that
             // comes in meanwhile (the GS handler kicks the next part of the frame) runs first, with the deadline taken
             // off the checkpoints like below; 100 ms without progress is logged and the vblank goes ahead.
-            if (vblankDue && ps2x::asyncvif::vblankWaitEnabled() && ps2x::asyncvif::active(m_runtime.memory()))
+            const bool asyncActive = ps2x::asyncvif::active(m_runtime.memory());
+            const bool strictVblankWait = ps2x::asyncvif::vblankWaitEnabled() && asyncActive;
+#if defined(__ANDROID__)
+            // Bound ahead-of-display frame/job drift without stalling normal multi-packet combat bursts.
+            // Fast frames (< 24 VU1 jobs and < 3 queued GS VSyncs) incur 0 wait; only true runaway backlog
+            // pauses briefly (max 8 ms) using wake-on-threshold condition variables.
+            const bool boundedBackpressure = !strictVblankWait && asyncActive &&
+                                             (ps2_async_vif_get_queue_depth() >= 24u ||
+                                              GSThreadedBackend::PendingVSyncCount() >= 3u);
+            if (vblankDue && (strictVblankWait || boundedBackpressure))
+#else
+            if (vblankDue && strictVblankWait)
+#endif
             {
                 lock.unlock();
                 const auto waitStart = std::chrono::steady_clock::now();
                 bool deferred = false;
-                while (ps2x::asyncvif::pipelineBusy(m_runtime.memory()))
+                auto stillWaiting = [&]() -> bool {
+                    if (strictVblankWait)
+                        return ps2x::asyncvif::pipelineBusy(m_runtime.memory());
+                    return ps2_async_vif_get_queue_depth() >= 20u ||
+                           GSThreadedBackend::PendingVSyncCount() >= 3u;
+                };
+                while (stillWaiting())
                 {
                     if (gsInterruptUnseen() || hasInterruptInvocation(m_pendingInvocations, currentThread()))
                     {
@@ -2679,7 +2839,9 @@ void EeScheduler::processDueDeadlines()
                         break;
                     }
 #if defined(__ANDROID__)
-                    if (std::chrono::steady_clock::now() - waitStart > std::chrono::milliseconds(12))
+                    const auto maxWait = strictVblankWait ? std::chrono::milliseconds(12)
+                                                          : std::chrono::milliseconds(8);
+                    if (std::chrono::steady_clock::now() - waitStart > maxWait)
                         break;
 #else
                     if (std::chrono::steady_clock::now() - waitStart > std::chrono::milliseconds(100))
@@ -2690,7 +2852,30 @@ void EeScheduler::processDueDeadlines()
                         break;
                     }
 #endif
-                    ps2x::asyncvif::waitPipelineIdle(m_runtime.memory(), std::chrono::microseconds(250));
+                    if (strictVblankWait)
+                    {
+                        ps2x::asyncvif::waitPipelineIdle(m_runtime.memory(), std::chrono::microseconds(250));
+                    }
+                    else if (ps2_async_vif_get_queue_depth() >= 20u)
+                    {
+                        ps2x::asyncvif::waitQueueBelow(m_runtime.memory(), 20u, std::chrono::microseconds(500));
+                    }
+                    else
+                    {
+                        GSThreadedBackend::WaitPendingVSyncBelow(3u, std::chrono::microseconds(500));
+                    }
+                }
+                const auto waitedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count();
+                if (waitedNs > 0)
+                {
+                    g_perfHostWaitNs.fetch_add(static_cast<uint64_t>(waitedNs), std::memory_order_relaxed);
+                    if (godhand::deepprof::active())
+                    {
+                        const uint8_t reason = strictVblankWait ? godhand::deepprof::kHostWaitVSyncBackpressure
+                                               : (ps2_async_vif_get_queue_depth() >= 20u) ? godhand::deepprof::kHostWaitVu1QueueFull
+                                                                                          : godhand::deepprof::kHostWaitVSyncBackpressure;
+                        godhand::deepprof::recordHostWait(reason, static_cast<uint64_t>(waitedNs));
+                    }
                 }
                 lock.lock();
                 if (deferred)
@@ -3071,6 +3256,7 @@ void EeScheduler::waitForEvent()
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
         lock.unlock();
+        t_inIdleSkip = true;
         uint64_t remaining = elapsed;
         while (remaining > 0u)
         {
@@ -3078,6 +3264,7 @@ void EeScheduler::waitForEvent()
             accountCycles(step);
             remaining -= step;
         }
+        t_inIdleSkip = false;
         m_checkpointPending.store(true, std::memory_order_release);
     }
 }

@@ -6,8 +6,16 @@
 #include "GS/GS.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/HW/GSTextureReplacements.h"
+#include "GS/Renderers/HW/GSRendererHW.h"
+#include "NativeRender.h"
+#include "NativeScreen.h"
+#include "NativeTextures.h"
+#include "NativeFrame.h"
+#include "GSDeepProfiler.h"
+#include "GS/GSPerfMon.h"
 #if defined(__ANDROID__)
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
+#include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/OpenGL/GSDeviceOGL.h"
 #include <android/log.h>
 #include <dlfcn.h>
@@ -16,14 +24,35 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+namespace pcsx2gs
+{
+    bool NativeDropPacket(const uint8_t *&data, uint32_t &qwc);
+    extern int g_pixelProbeFrame;
+    void PixelProbe(const char *what);
+    std::atomic<int> g_crunchy{0};
+    std::atomic<uint32_t> g_frame{0};
+    std::atomic<bool> g_nativePicture{false};
+    std::atomic<int> g_nativeMode{0};
+    std::atomic<bool> g_nativeChecks{false};
+    std::atomic<bool> g_nativeNoRt{true};
+    std::atomic<bool> g_nativeQuads{false};
+    std::atomic<bool> g_preciseDepth{false};
+    std::atomic<bool> g_perspectiveShading{false};
+    std::atomic<bool> g_drawDof{true};
+}
 
 extern Pcsx2Config EmuConfig;
 
@@ -45,7 +74,42 @@ namespace
         options.Dithering = 0;
         options.MaxAnisotropy = 0;
         options.TriFilter = TriFiltering::Off;
+        options.CASMode = GSCASMode::Disabled;
+        options.FXAA = false;
         options.TexturePreloading = TexturePreloadingLevel::Partial;
+    }
+
+    std::atomic<int32_t> g_pendingGraphicsUpdate{0};
+    std::mutex g_pendingGraphicsMutex;
+    std::vector<std::pair<std::string, std::string>> g_pendingGraphicsOptions;
+
+    void ApplyQualityOption(Pcsx2Config::GSOptions &options, const std::string_view key, const std::string_view val)
+    {
+        const int value = std::atoi(std::string(val).c_str());
+        if (key == "cas")
+            options.CASMode = static_cast<GSCASMode>(std::clamp(value, 0, 2));
+        else if (key == "cas_sharpness")
+            options.CAS_Sharpness = static_cast<u8>(std::clamp(value, 0, 100));
+        else if (key == "fxaa")
+            options.FXAA = (value != 0);
+        else if (key == "texture_filtering")
+            options.TextureFiltering = static_cast<BiFiltering>(std::clamp(value, 0, 3));
+        else if (key == "anisotropy")
+        {
+#if defined(__ANDROID__)
+            (void)value;
+            options.MaxAnisotropy = 0; // Software multi-tap aniso breaks UVs without mipmaps on mobile
+#else
+            options.MaxAnisotropy = static_cast<u8>(std::clamp(value, 0, 16));
+#endif
+        }
+        else if (key == "blending")
+            options.AccurateBlendingUnit = static_cast<AccBlendLevel>(std::clamp(value, 0, 5));
+        else if (key == "skipdraw")
+        {
+            options.SkipDrawStart = value > 0 ? 1 : 0;
+            options.SkipDrawEnd = std::max(0, value);
+        }
     }
 
     // God Hand (SLUS-21503) official PCSX2 GameIndex.yaml configuration:
@@ -64,6 +128,7 @@ namespace
         options.UserHacks_DisablePartialInvalidation = true; // Prevent TBDR tile splits
         options.UserHacks_DisableSafeFeatures = true;        // Skip redundant slow clears
         options.UserHacks_AutoFlush = GSHWAutoFlushLevel::Disabled;
+        options.UserHacks_DrawBuffering = false;
         options.HWAccurateAlphaTest = false;                   // AccurateDATE = Off: Restores 60 FPS on Mali/Adreno TBDR
         options.UserHacks_DisableDepthSupport = false;         // Keep depth buffer emulation intact to prevent fullscreen blur smearing
         options.UserHacks_TextureInsideRt = GSTextureInRtMode::Disabled;
@@ -78,14 +143,23 @@ namespace
         options.GetSkipCountFunctionId = -1;
         options.SkipDuplicateFrames = false;
         options.TriFilter = TriFiltering::Off;
-        options.TexturePreloading = TexturePreloadingLevel::Full;
-        // SkipDraw: Cleanly strips the depth-of-field blur quad without corrupting framebuffers
-        const char *skipDrawEnv = std::getenv("PS2X_SKIPDRAW");
 #if defined(__ANDROID__)
-        const int skipDrawVal = skipDrawEnv ? std::atoi(skipDrawEnv) : 1;
+        // Disable motion-adaptive deinterlacing on Android: avoids double-height m_mad RT (~30 MB at 4x),
+        // eliminates two extra fullscreen TBDR passes per frame, and prevents alternating scanline discard artifacts.
+        options.InterlaceMode = GSInterlaceMode::Off;
+        // On Android unified memory, Full preloading caches up to 1 GB of textures and drives RSS to OOM.
+        // Partial still preloads <=512x512 / <=1024x256 textures cleanly while keeping RSS bounded.
+        options.TexturePreloading = TexturePreloadingLevel::Partial;
 #else
-        const int skipDrawVal = skipDrawEnv ? std::atoi(skipDrawEnv) : 0;
+        options.TexturePreloading = TexturePreloadingLevel::Full;
 #endif
+        // Default AMD CAS Sharpen Only (40%) on Android for noticeably crisper textures at near-zero GPU cost.
+        options.CASMode = GSCASMode::SharpenOnly;
+        options.CAS_Sharpness = 40;
+        // SkipDraw: kClassCFilterMain (0x002A0940) is already bypassed cleanly in function_hooks.cpp,
+        // so default SkipDraw=0 keeps valid effects intact and stops NativeRender from bailing out.
+        const char *skipDrawEnv = std::getenv("PS2X_SKIPDRAW");
+        const int skipDrawVal = skipDrawEnv ? std::atoi(skipDrawEnv) : 0;
         options.SkipDrawStart = skipDrawVal > 0 ? 1 : 0;
         options.SkipDrawEnd = skipDrawVal;
         options.VsyncQueueSize = 2;
@@ -136,7 +210,14 @@ namespace
             else if (key == "trilinear")
                 options.TriFilter = static_cast<TriFiltering>(std::clamp(value, -1, 2));
             else if (key == "anisotropy")
+            {
+#if defined(__ANDROID__)
+                (void)value;
+                options.MaxAnisotropy = 0;
+#else
                 options.MaxAnisotropy = clampU8(value, 0, 16);
+#endif
+            }
             else if (key == "cas")
                 options.CASMode = static_cast<GSCASMode>(std::clamp(value, 0, 2));
             else if (key == "cas_sharpness")
@@ -178,6 +259,8 @@ namespace
             }
         }
     }
+
+    void SetScale(float scale);
 
     int Open(const Pcsx2GsOpenParams *params)
     {
@@ -237,7 +320,7 @@ namespace
             // blinking meshes, and FBO feedback blit stalls.
             options.DisableFramebufferFetch = false;
             options.EnableAdrenoFramebufferFetch = true;
-            options.OverrideTextureBarriers = 1;
+            options.OverrideTextureBarriers = 2; // Auto: use framebuffer fetch / real barrier only, never force fallback memory barrier
             options.AccurateBlendingUnit = AccBlendLevel::Minimum;
             options.UserHacks_DisableSafeFeatures = true;
             options.UserHacks_DisableDepthSupport = false;
@@ -264,7 +347,7 @@ namespace
                 options.Renderer = GSRendererType::OGL;
                 options.DisableFramebufferFetch = false;
                 options.EnableAdrenoFramebufferFetch = true;
-                options.OverrideTextureBarriers = 1;
+                options.OverrideTextureBarriers = 2; // Auto: use framebuffer fetch / real barrier only
                 options.AccurateBlendingUnit = AccBlendLevel::Minimum;
                 options.UserHacks_DisableSafeFeatures = true;
                 options.UserHacks_DisableDepthSupport = false;
@@ -306,9 +389,21 @@ gs_open_success:
         g_open = false;
     }
 
+    std::atomic<int> g_frameCheckWanted{-1};
+    void FrameCheckApply()
+    {
+        const int want = g_frameCheckWanted.exchange(-1, std::memory_order_relaxed);
+        if (want >= 0)
+        {
+            pcsx2gs::frame::SetOn(want != 0);
+            pcsx2gs::g_frameCheck = want != 0;
+        }
+    }
+
     void Gif(const uint8_t *data, uint32_t qwc)
     {
-        if (g_open && data && qwc)
+        FrameCheckApply();
+        if (g_open && data && qwc && !pcsx2gs::frame::Chunk(data, qwc) && !pcsx2gs::NativeDropPacket(data, qwc))
             GSgifTransfer(data, qwc);
     }
 
@@ -351,20 +446,38 @@ gs_open_success:
         if (!g_open || !regs)
             return;
         const int32_t pendingUp = g_pendingUltraPotato.exchange(-1, std::memory_order_acq_rel);
-        if (pendingUp >= 0)
+        const bool hasPendingGfx = (g_pendingGraphicsUpdate.exchange(0, std::memory_order_acq_rel) != 0);
+        if (pendingUp >= 0 || hasPendingGfx)
         {
-            g_ultraPotatoEnabled.store(pendingUp, std::memory_order_release);
+            if (hasPendingGfx)
+            {
+                std::vector<std::pair<std::string, std::string>> batch;
+                {
+                    std::lock_guard<std::mutex> lock(g_pendingGraphicsMutex);
+                    batch.swap(g_pendingGraphicsOptions);
+                }
+                for (const auto &[k, v] : batch)
+                    ApplyQualityOption(g_baselineOptions, k, v);
+            }
+            if (pendingUp >= 0)
+                g_ultraPotatoEnabled.store(pendingUp, std::memory_order_release);
             Pcsx2Config::GSOptions next = g_baselineOptions;
             next.LoadTextureReplacements = GSConfig.LoadTextureReplacements;
             next.LoadTextureReplacementsAsync = GSConfig.LoadTextureReplacementsAsync;
             next.PrecacheTextureReplacements = GSConfig.PrecacheTextureReplacements;
             next.UpscaleMultiplier = g_userScale;
-            if (pendingUp != 0)
+            if (g_ultraPotatoEnabled.load(std::memory_order_acquire) != 0)
             {
                 ApplyUltraPotatoOverrides(next);
             }
             EmuConfig.GS = next;
             GSUpdateConfig(next);
+        }
+        pcsx2gs::g_frame.fetch_add(1u, std::memory_order_relaxed);
+        for (const auto &[key, value] : pcsx2gs::frame::TakeOptions())
+        {
+            if (key == "scale")
+                SetScale(static_cast<float>(std::atof(value.c_str())));
         }
         for (u32 i = 0; i < 15u; ++i)
             std::memcpy(g_regs + i * 0x10u, &regs->regset1[i], 8);
@@ -372,7 +485,61 @@ gs_open_success:
         std::memcpy(g_regs + 0x1010, &regs->imr, 8);
         std::memcpy(g_regs + 0x1040, &regs->busdir, 8);
         std::memcpy(g_regs + 0x1080, &regs->siglblid, 8);
+        pcsx2gs::frame::GsVSync();
         GSvsync((regs->csr & 0x2000u) ? 0u : 1u, true);
+        static bool s_dpGpuTimingOn = false;
+        if (pcsx2gs::prof::active())
+        {
+            if (g_gs_device && !s_dpGpuTimingOn)
+            {
+                s_dpGpuTimingOn = g_gs_device->SetGPUTimingEnabled(true);
+            }
+            pcsx2gs::prof::recordPerfMonFrame(
+                g_perfmon.GetCounter(GSPerfMon::DrawCalls),
+                g_perfmon.GetCounter(GSPerfMon::Prim),
+                g_perfmon.GetCounter(GSPerfMon::Draw),
+                g_perfmon.GetCounter(GSPerfMon::RenderPasses),
+                g_perfmon.GetCounter(GSPerfMon::Barriers),
+                g_perfmon.GetCounter(GSPerfMon::Readbacks),
+                g_perfmon.GetCounter(GSPerfMon::TextureCopies),
+                g_perfmon.GetCounter(GSPerfMon::TextureUploads),
+                g_perfmon.GetCounter(GSPerfMon::Swizzle),
+                g_perfmon.GetCounter(GSPerfMon::Unswizzle),
+                g_perfmon.GetCounter(GSPerfMon::SyncPoint));
+            static uint32_t s_dpMemTick = 0;
+            if ((++s_dpMemTick & 15u) == 0u)
+            {
+                uint64_t srcB = 0, tgtB = 0, hashB = 0, vmaUsed = 0, vmaBudget = 0, vmaAlloc = 0;
+                if (g_texture_cache)
+                {
+                    srcB = g_texture_cache->GetSourceMemoryUsage();
+                    tgtB = g_texture_cache->GetTargetMemoryUsage();
+                    hashB = g_texture_cache->GetTotalHashCacheMemoryUsage();
+                }
+#if defined(__ANDROID__)
+                if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::Vulkan)
+                {
+                    if (auto *vk = static_cast<GSDeviceVK *>(g_gs_device.get()); vk && vk->GetAllocator())
+                    {
+                        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+                        vmaGetHeapBudgets(vk->GetAllocator(), budgets);
+                        for (u32 h = 0; h < VK_MAX_MEMORY_HEAPS; ++h)
+                        {
+                            vmaUsed += budgets[h].usage;
+                            vmaBudget += budgets[h].budget;
+                            vmaAlloc += budgets[h].statistics.allocationBytes;
+                        }
+                    }
+                }
+#endif
+                pcsx2gs::prof::recordMemoryStats(srcB, tgtB, hashB, vmaUsed, vmaBudget, vmaAlloc);
+            }
+        }
+        else if (g_gs_device && s_dpGpuTimingOn)
+        {
+            g_gs_device->SetGPUTimingEnabled(false);
+            s_dpGpuTimingOn = false;
+        }
         WritePresentStats();
 
         // Process pending texture pack folder changes safely on GSThread at frame boundary
@@ -446,7 +613,9 @@ gs_open_success:
         if (!g_open || !data || !g_gs_renderer)
             return;
         g_gs_renderer->Reset(true);
-        std::memcpy(g_gs_renderer->m_mem.m_vm8, data, std::min<size_t>(size, g_gs_renderer->m_mem.m_vmsize));
+        const size_t n = std::min<size_t>(size, g_gs_renderer->m_mem.m_vmsize);
+        std::memcpy(g_gs_renderer->m_mem.m_vm8, data, n);
+        pcsx2gs::tex::Load(data, n);
     }
 
     uint32_t SaveVram(uint8_t *dst, uint32_t size)
@@ -602,4 +771,507 @@ extern "C" PCSX2GS_EXPORT void pcsx2gs_set_ultra_potato(int32_t enabled)
     const int32_t val = enabled ? 1 : 0;
     g_ultraPotatoEnabled.store(val, std::memory_order_release);
     g_pendingUltraPotato.store(val, std::memory_order_release);
+}
+
+extern "C" PCSX2GS_EXPORT void pcsx2gs_flush_shader_cache(int wait_for_disk)
+{
+#if defined(__ANDROID__)
+    if (g_vulkan_shader_cache)
+    {
+        g_vulkan_shader_cache->FlushPipelineCache();
+        if (wait_for_disk != 0)
+            VKShaderCache::WaitForPendingFlush();
+    }
+#else
+    (void)wait_for_disk;
+#endif
+}
+
+extern "C" PCSX2GS_EXPORT int pcsx2gs_warm_vulkan(
+    const char *resources, const char *cache,
+    void (*progress_cb)(int done, int total, void *user), void *user)
+{
+#if defined(__ANDROID__)
+    if (g_open || g_gs_device)
+        return 0;
+
+    pcsx2gs::SetFolders(resources ? resources : "", cache ? cache : "");
+    WindowInfo wi{};
+    wi.type = WindowInfo::Type::Surfaceless;
+    wi.surface_width = 1u;
+    wi.surface_height = 1u;
+    pcsx2gs::SetRenderWindow(wi);
+
+    Pcsx2Config::GSOptions options;
+    options.Renderer = GSRendererType::VK;
+    const char *scaleEnv = std::getenv("PS2X_GS_SCALE");
+    options.UpscaleMultiplier = scaleEnv ? std::clamp(static_cast<float>(std::atof(scaleEnv)), 0.25f, 8.0f) : 1.0f;
+    ApplyGameFixes(options);
+    const char *upEnv = std::getenv("PS2X_ULTRA_POTATO");
+    const bool ultraPotato = (g_ultraPotatoEnabled.load(std::memory_order_acquire) != 0) || (upEnv && *upEnv == '1');
+    if (ultraPotato)
+        ApplyUltraPotatoOverrides(options);
+    EmuConfig.GS = options;
+    GSConfig = options;
+
+    auto dev = std::make_unique<GSDeviceVK>();
+    GSDeviceVK *vkDev = dev.get();
+    g_gs_device = std::move(dev);
+
+    if (!vkDev->Create(GSVSyncMode::Disabled, false))
+    {
+        __android_log_print(ANDROID_LOG_WARN, "pcsx2-gs", "pcsx2gs_warm_vulkan: GSDeviceVK::Create(Surfaceless) failed");
+        vkDev->Destroy();
+        g_gs_device.reset();
+        return 0;
+    }
+
+    vkDev->StartWarmup(false);
+    while (vkDev->IsWarmupRunning())
+    {
+        size_t done = 0, total = 0;
+        vkDev->GetWarmupProgress(done, total);
+        if (progress_cb)
+            progress_cb(static_cast<int>(done), static_cast<int>(total), user);
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    }
+    vkDev->WaitForWarmup();
+    {
+        size_t done = 0, total = 0;
+        vkDev->GetWarmupProgress(done, total);
+        if (progress_cb)
+            progress_cb(static_cast<int>(done), static_cast<int>(total), user);
+    }
+
+    if (g_vulkan_shader_cache)
+    {
+        g_vulkan_shader_cache->FlushPipelineCache();
+        VKShaderCache::WaitForPendingFlush();
+    }
+
+    vkDev->Destroy();
+    g_gs_device.reset();
+    return 1;
+#else
+    (void)resources;
+    (void)cache;
+    (void)progress_cb;
+    (void)user;
+    return 0;
+#endif
+}
+
+extern "C" PCSX2GS_EXPORT void pcsx2gs_set_option(const char *key, const char *value)
+{
+    if (!key || !value)
+        return;
+    if (std::strcmp(key, "native_render") == 0)
+        pcsx2gs::g_nativeMode.store(std::strcmp(value, "shadow") == 0 ? 1 : std::strcmp(value, "live") == 0 ? 2 : 0,
+            std::memory_order_relaxed);
+    else if (std::strcmp(key, "native_picture") == 0)
+        pcsx2gs::g_nativePicture.store(*value != '0', std::memory_order_relaxed);
+    else if (std::strcmp(key, "native_picture_dump") == 0)
+        pcsx2gs::native::PictureDump(value);
+    else if (std::strcmp(key, "native_checks") == 0)
+        pcsx2gs::g_nativeChecks.store(*value != '0', std::memory_order_relaxed);
+    else if (std::strcmp(key, "frame_check") == 0)
+        g_frameCheckWanted.store(*value != '0' ? 1 : 0, std::memory_order_relaxed);
+    else if (std::strcmp(key, "native_textures") == 0)
+        pcsx2gs::tex::g_mode.store(std::clamp(std::atoi(value), 0, 2), std::memory_order_relaxed);
+    else if (std::strcmp(key, "native_textures_timed") == 0)
+        pcsx2gs::tex::g_timed.store(std::atoi(value) != 0, std::memory_order_relaxed);
+    else if (std::strcmp(key, "native_no_rt") == 0)
+        pcsx2gs::g_nativeNoRt.store(*value != '0', std::memory_order_relaxed);
+    else if (std::strcmp(key, "native_quads") == 0)
+        pcsx2gs::g_nativeQuads.store(*value != '0', std::memory_order_relaxed);
+    else if (std::strcmp(key, "dof") == 0)
+        pcsx2gs::g_drawDof.store(*value != '0', std::memory_order_relaxed);
+    else if (std::strcmp(key, "precise_depth") == 0)
+        pcsx2gs::g_preciseDepth.store(*value != '0', std::memory_order_relaxed);
+    else if (std::strcmp(key, "perspective_shading") == 0)
+        pcsx2gs::g_perspectiveShading.store(*value != '0', std::memory_order_relaxed);
+    else if (std::strcmp(key, "cas") == 0 || std::strcmp(key, "cas_sharpness") == 0 ||
+             std::strcmp(key, "fxaa") == 0 || std::strcmp(key, "texture_filtering") == 0 ||
+             std::strcmp(key, "anisotropy") == 0 || std::strcmp(key, "blending") == 0 ||
+             std::strcmp(key, "skipdraw") == 0)
+    {
+        std::lock_guard<std::mutex> lock(g_pendingGraphicsMutex);
+        g_pendingGraphicsOptions.emplace_back(key, value);
+        g_pendingGraphicsUpdate.store(1, std::memory_order_release);
+    }
+}
+
+// ---- Native draw batching & packet takeover inside pcsx2gs ----
+namespace
+{
+    struct NativeDrawStats
+    {
+        uint64_t draws = 0, vertices = 0, unpaired = 0;
+        uint64_t foreign = 0;
+        uint64_t recordPath = 0, dropped = 0, sentRebuilt = 0, dropMismatch = 0;
+        uint64_t byProgram[8] = {}, verticesBy[8] = {};
+    } g_nativeStats;
+
+    using CensusKey = std::array<uint64_t, 3>;
+    std::map<CensusKey, uint64_t> g_nativeCensus;
+    std::map<std::string, uint64_t> g_nativeDecisions;
+    uint64_t g_nativeDrawsPerPair[3] = {};
+    uint32_t g_nativePairDraws = 0;
+    struct NativeXY
+    {
+        int32_t x, y;
+        bool adc;
+    };
+    std::vector<NativeXY> g_nativeXY;
+    size_t g_nativeXYRecord = 0;
+    int g_nativeOverlap = -1;
+
+    bool nativeTrianglesOverlap()
+    {
+        struct Tri
+        {
+            int64_t x[3], y[3];
+            int64_t minx, maxx, miny, maxy;
+            int64_t sign;
+        };
+        std::vector<Tri> tris;
+        for (size_t i = 2; i < g_nativeXY.size(); ++i)
+        {
+            if (g_nativeXY[i].adc)
+                continue;
+            Tri t;
+            for (int k = 0; k < 3; ++k)
+            {
+                t.x[k] = g_nativeXY[i - 2 + k].x;
+                t.y[k] = g_nativeXY[i - 2 + k].y;
+            }
+            const int64_t area = (t.x[1] - t.x[0]) * (t.y[2] - t.y[0]) - (t.y[1] - t.y[0]) * (t.x[2] - t.x[0]);
+            if (area == 0)
+                continue;
+            t.sign = area > 0 ? 1 : -1;
+            t.minx = std::min({t.x[0], t.x[1], t.x[2]});
+            t.maxx = std::max({t.x[0], t.x[1], t.x[2]});
+            t.miny = std::min({t.y[0], t.y[1], t.y[2]});
+            t.maxy = std::max({t.y[0], t.y[1], t.y[2]});
+            tris.push_back(t);
+        }
+        const auto separates = [](const Tri &a, const Tri &b) {
+            for (int e = 0; e < 3; ++e)
+            {
+                const int64_t ex = a.x[(e + 1) % 3] - a.x[e], ey = a.y[(e + 1) % 3] - a.y[e];
+                bool outside = true;
+                for (int k = 0; k < 3 && outside; ++k)
+                    outside = a.sign * (ex * (b.y[k] - a.y[e]) - ey * (b.x[k] - a.x[e])) <= 0;
+                if (outside)
+                    return true;
+            }
+            return false;
+        };
+        for (size_t i = 0; i < tris.size(); ++i)
+            for (size_t j = i + 1; j < tris.size(); ++j)
+            {
+                const Tri &a = tris[i], &b = tris[j];
+                if (a.maxx <= b.minx || b.maxx <= a.minx || a.maxy <= b.miny || b.maxy <= a.miny)
+                    continue;
+                if (!separates(a, b) && !separates(b, a))
+                    return true;
+            }
+        return false;
+    }
+}
+
+namespace pcsx2gs
+{
+    bool g_nativeRecordOpen = false;
+    bool g_nativeBatchOpen = false;
+    bool g_nativeShadowPair = false;
+    bool g_nativeLivePair = false;
+    bool g_nativeCap = false;
+    bool g_nativeTake = false;
+    uint64_t g_nativeRecordTag[2] = {};
+    uint32_t g_nativeSkipQwc = 0;
+
+    void NativeDecisionMet(const char *key, bool pass_then_fail)
+    {
+        ++g_nativePairDraws;
+        std::string k = key;
+        if (pass_then_fail)
+        {
+            if (g_nativeOverlap < 0)
+                g_nativeOverlap = nativeTrianglesOverlap() ? 1 : 0;
+            k += g_nativeOverlap ? " | tris overlap yes" : " | tris overlap no";
+        }
+        ++g_nativeDecisions[k];
+    }
+
+    void NativeDrawGate(GSState &gs);
+    bool NativeTake(GSState &gs, u32 count);
+    bool NativeTraceSkip();
+    void NativeTraceDone(GSState &gs);
+    const GIFPackedReg *NativeRebuild();
+    const GSVertex *NativeQueueVertices();
+    void NativeMaterialise(GSState &gs, u8 why);
+    void NativeFlushed(GSState &, bool prim_flushed);
+}
+
+namespace
+{
+    bool nativeBatching() { return !GSConfig.UserHacks_DrawBuffering; }
+
+    void nativeBatchOpen()
+    {
+        const int mode = pcsx2gs::g_nativeMode.load(std::memory_order_relaxed);
+        pcsx2gs::g_nativeLivePair = mode == 2 && g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::Vulkan;
+        pcsx2gs::g_nativeShadowPair = !pcsx2gs::g_nativeLivePair;
+        pcsx2gs::g_nativeCap = pcsx2gs::g_nativeShadowPair;
+        if (pcsx2gs::g_nativeShadowPair)
+        {
+            g_nativeXY.clear();
+            g_nativeOverlap = -1;
+            g_nativePairDraws = 0;
+            if (GSRendererHW *hw = dynamic_cast<GSRendererHW *>(g_gs_renderer.get()))
+                hw->KamiteNativePathReset();
+        }
+        pcsx2gs::g_nativeBatchOpen = true;
+        pcsx2gs::native::BatchBegin();
+    }
+
+    void nativeBatchClose(bool prim_flushed)
+    {
+        if (g_gs_renderer && g_gs_renderer->m_km_virtual)
+            pcsx2gs::native::QueueDetach();
+        if (pcsx2gs::g_nativeShadowPair && pcsx2gs::native::BatchRecords() != 0u)
+        {
+            ++g_nativeDrawsPerPair[g_nativePairDraws < 2u ? g_nativePairDraws : 2u];
+            if (GSRendererHW *hw = dynamic_cast<GSRendererHW *>(g_gs_renderer.get()))
+            {
+                if (g_nativePairDraws == 0u)
+                    hw->KamiteNativeNoDraw(prim_flushed);
+                pcsx2gs::native::HW::Own(*hw);
+            }
+        }
+        if (pcsx2gs::g_nativeLivePair)
+            pcsx2gs::native::LiveEnd();
+        pcsx2gs::native::End();
+        pcsx2gs::g_nativeBatchOpen = false;
+        pcsx2gs::g_nativeShadowPair = false;
+        pcsx2gs::g_nativeLivePair = false;
+        pcsx2gs::g_nativeCap = false;
+    }
+
+    void nativeSendRebuilt(const Pcsx2GsNativeDraw &draw)
+    {
+        const u8 *p = pcsx2gs::native::HW::Rebuild(draw.tag, draw.vertices, draw.count, true);
+        ++g_nativeStats.sentRebuilt;
+        GSgifTransfer(p, 1u + 3u * draw.count);
+    }
+
+    bool nativeDrawsOn()
+    {
+        return pcsx2gs::g_nativeMode.load(std::memory_order_relaxed) != 0 && g_gs_device &&
+               g_gs_device->GetRenderAPI() == RenderAPI::Vulkan;
+    }
+}
+
+void pcsx2gs::NativeDrawGate(GSState &gs)
+{
+    if (!pcsx2gs::g_nativeShadowPair && !pcsx2gs::g_nativeLivePair)
+        return;
+    if (pcsx2gs::native::HW::Gate(gs))
+        return;
+    ++g_nativeStats.foreign;
+    pcsx2gs::g_nativeShadowPair = false;
+    pcsx2gs::g_nativeLivePair = false;
+    pcsx2gs::g_nativeCap = false;
+}
+
+bool pcsx2gs::NativeTake(GSState &gs, u32 count)
+{
+    if (!pcsx2gs::g_nativeLivePair)
+        return false;
+    return pcsx2gs::native::HW::Take(gs, count);
+}
+
+bool pcsx2gs::NativeTraceSkip() { return pcsx2gs::native::HW::TraceSkip(); }
+void pcsx2gs::NativeTraceDone(GSState &gs) { pcsx2gs::native::HW::TraceDone(gs); }
+
+const GIFPackedReg *pcsx2gs::NativeRebuild()
+{
+    uint32_t n = 0;
+    const Pcsx2GsNativeVertex *v = pcsx2gs::native::RecordVertices(n);
+    return reinterpret_cast<const GIFPackedReg *>(pcsx2gs::native::HW::Rebuild(g_nativeRecordTag, v, n, false));
+}
+const GSVertex *pcsx2gs::NativeQueueVertices() { return pcsx2gs::native::QueueVertices(); }
+void pcsx2gs::NativeMaterialise(GSState &gs, u8 why) { pcsx2gs::native::HW::Materialise(gs, why); }
+
+bool pcsx2gs::NativeDropPacket(const uint8_t *&data, uint32_t &qwc)
+{
+    if (g_nativeSkipQwc == 0)
+        return false;
+    if (qwc < g_nativeSkipQwc)
+    {
+        ++g_nativeStats.dropMismatch;
+        g_nativeSkipQwc = 0;
+        return false;
+    }
+    ++g_nativeStats.dropped;
+    data += static_cast<size_t>(g_nativeSkipQwc) * 16u;
+    qwc -= g_nativeSkipQwc;
+    g_nativeSkipQwc = 0;
+    return qwc == 0;
+}
+
+void pcsx2gs::NativeFlushed(GSState &, bool prim_flushed)
+{
+    std::vector<NativeXY> record;
+    if (pcsx2gs::g_nativeRecordOpen && pcsx2gs::g_nativeShadowPair && g_nativeXYRecord <= g_nativeXY.size())
+        record.assign(g_nativeXY.begin() + static_cast<std::ptrdiff_t>(g_nativeXYRecord), g_nativeXY.end());
+    nativeBatchClose(prim_flushed);
+    if (pcsx2gs::g_nativeRecordOpen)
+    {
+        nativeBatchOpen();
+        if (pcsx2gs::g_nativeShadowPair)
+        {
+            g_nativeXY = std::move(record);
+            g_nativeXYRecord = 0;
+        }
+    }
+}
+
+extern "C" PCSX2GS_EXPORT uint32_t pcsx2gs_native_on(void)
+{
+    return g_open && nativeDrawsOn() && pcsx2gs::screen::Ready() ? 1u : 0u;
+}
+
+static bool g_screenDraw = false;
+
+extern "C" PCSX2GS_EXPORT void pcsx2gs_native_draw(const Pcsx2GsNativeDraw *draw)
+{
+    if (!draw || !g_open || !g_gs_renderer)
+        return;
+    if (!nativeDrawsOn())
+    {
+        if (draw->packet_omitted && draw->program != PCSX2GS_SCREEN_PROGRAM)
+            nativeSendRebuilt(*draw);
+        return;
+    }
+    if (draw->program == PCSX2GS_SCREEN_PROGRAM)
+    {
+        Pcsx2GsScreenOp op;
+        std::memcpy(&op, draw->vertices, sizeof(op));
+        g_screenDraw = true;
+        if (op.kind == PCSX2GS_SCREEN_MOVIE)
+        {
+            const size_t head = offsetof(Pcsx2GsScreenOp, table);
+            pcsx2gs::screen::Movie(op, reinterpret_cast<const uint8_t *>(draw->vertices) + head, draw->count * sizeof(Pcsx2GsNativeVertex) - head);
+            pcsx2gs::frame::GsScreen(op.kind);
+            return;
+        }
+        g_gs_renderer->Flush(GSState::GSFlushReason::UNKNOWN);
+        if (!pcsx2gs::screen::Run(op))
+        {
+            alignas(16) u8 packet[sizeof(op.table)];
+            std::memcpy(packet, op.table, sizeof(packet));
+            pcsx2gs::frame::GsFallback(true);
+            GSgifTransfer(packet, std::min<u32>(op.count, sizeof(packet) / 16u));
+            if (pcsx2gs::frame::On())
+                g_gs_renderer->Flush(GSState::GSFlushReason::UNKNOWN);
+            pcsx2gs::frame::GsFallback(false);
+        }
+        if (pcsx2gs::g_pixelProbeFrame >= 0)
+            pcsx2gs::PixelProbe("screen op");
+        pcsx2gs::frame::GsScreen(op.kind);
+        return;
+    }
+    if (pcsx2gs::g_nativeRecordOpen)
+        ++g_nativeStats.unpaired;
+    if (!nativeBatching())
+    {
+        if (pcsx2gs::g_nativeBatchOpen)
+            nativeBatchClose(false);
+        g_gs_renderer->Flush(GSState::GSFlushReason::UNKNOWN);
+    }
+    else if (pcsx2gs::g_nativeBatchOpen && g_gs_renderer->KamitePendingIndices() == 0u)
+        nativeBatchClose(false);
+    ++g_nativeStats.draws;
+    g_nativeStats.vertices += draw->count;
+    ++g_nativeStats.byProgram[draw->program & 7u];
+    g_nativeStats.verticesBy[draw->program & 7u] += draw->count;
+    if (!pcsx2gs::g_nativeBatchOpen)
+        nativeBatchOpen();
+    if (pcsx2gs::g_nativeShadowPair)
+    {
+        const size_t at = g_nativeXY.size();
+        g_nativeXYRecord = at;
+        g_nativeXY.resize(at + draw->count);
+        for (uint32_t i = 0; i < draw->count; ++i)
+            g_nativeXY[at + i] = {draw->vertices[i].x, draw->vertices[i].y, i < 2u || draw->vertices[i].adc != 0};
+        g_nativeOverlap = -1;
+    }
+    pcsx2gs::g_nativeRecordOpen = true;
+    pcsx2gs::native::RecordBegin(*draw);
+    pcsx2gs::g_nativeTake = pcsx2gs::native::QueueOn();
+    pcsx2gs::g_nativeRecordTag[0] = draw->tag[0];
+    pcsx2gs::g_nativeRecordTag[1] = draw->tag[1];
+    pcsx2gs::g_nativeSkipQwc = 0;
+    if (pcsx2gs::g_nativeTake && g_gs_renderer->KamiteRecordPacket(draw->tag, draw->count))
+    {
+        ++g_nativeStats.recordPath;
+        if (!draw->packet_omitted)
+            pcsx2gs::g_nativeSkipQwc = 1u + 3u * draw->count;
+    }
+    else if (draw->packet_omitted)
+        nativeSendRebuilt(*draw);
+}
+
+extern "C" PCSX2GS_EXPORT void pcsx2gs_native_draw_end(void)
+{
+    if (!g_open || !g_gs_renderer || !nativeDrawsOn())
+        return;
+    if (std::exchange(g_screenDraw, false))
+        return;
+    if (!pcsx2gs::g_nativeRecordOpen)
+        ++g_nativeStats.unpaired;
+    pcsx2gs::native::RecordEnd();
+    pcsx2gs::g_nativeRecordOpen = false;
+    pcsx2gs::g_nativeTake = false;
+    if (!nativeBatching())
+        g_gs_renderer->Flush(GSState::GSFlushReason::UNKNOWN);
+}
+
+extern "C" PCSX2GS_EXPORT uint32_t pcsx2gs_native_evidence(const char *base)
+{
+    return pcsx2gs::native::Evidence(base);
+}
+
+extern "C" PCSX2GS_EXPORT uint32_t pcsx2gs_native_pictures(const char *base)
+{
+    return pcsx2gs::native::Pictures(base);
+}
+
+extern "C" PCSX2GS_EXPORT uint32_t pcsx2gs_native_report(char *dst, uint32_t size)
+{
+    std::string text;
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "native draws %llu (vertices %llu; scenery %llu, characters %llu, specular %llu, clip %llu, effects %llu, 2D %llu), foreign %llu, recordPath %llu, dropped %llu, sentRebuilt %llu\n",
+                  static_cast<unsigned long long>(g_nativeStats.draws), static_cast<unsigned long long>(g_nativeStats.vertices),
+                  static_cast<unsigned long long>(g_nativeStats.byProgram[1]), static_cast<unsigned long long>(g_nativeStats.byProgram[2]),
+                  static_cast<unsigned long long>(g_nativeStats.byProgram[3]), static_cast<unsigned long long>(g_nativeStats.byProgram[4]),
+                  static_cast<unsigned long long>(g_nativeStats.byProgram[5]), static_cast<unsigned long long>(g_nativeStats.byProgram[6]),
+                  static_cast<unsigned long long>(g_nativeStats.foreign), static_cast<unsigned long long>(g_nativeStats.recordPath),
+                  static_cast<unsigned long long>(g_nativeStats.dropped), static_cast<unsigned long long>(g_nativeStats.sentRebuilt));
+    text += line;
+    text += pcsx2gs::screen::Report();
+    text += pcsx2gs::frame::Report();
+    text += pcsx2gs::native::Report();
+    text += pcsx2gs::tex::Report();
+    const uint32_t len = static_cast<uint32_t>(text.size());
+    if (dst && size)
+    {
+        const uint32_t k = len < size - 1u ? len : size - 1u;
+        std::memcpy(dst, text.data(), k);
+        dst[k] = '\0';
+    }
+    return len;
 }

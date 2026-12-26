@@ -8,12 +8,15 @@
 #include "GS/GSGL.h"
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
+#include "GSDeepProfiler.h"
 #include "Host.h"
 
 #include "common/Console.h"
 #include "common/Error.h"
+#include "common/Path.h"
 #include "common/ScopedGuard.h"
 #include "common/StringUtil.h"
+#include <chrono>
 
 #include "imgui.h"
 #include "IconsFontAwesome.h"
@@ -21,6 +24,9 @@
 #include <cinttypes>
 #include <fstream>
 #include <sstream>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 static constexpr u32 g_vs_pc_index        = 4;
 static constexpr u32 g_vs_ib_index        = 3;
@@ -28,12 +34,21 @@ static constexpr u32 g_vs_vb_index        = 2;
 static constexpr u32 g_vs_cb_index        = 1;
 static constexpr u32 g_ps_cb_index        = 0;
 
+#if defined(__ANDROID__)
+static constexpr u32 VERTEX_BUFFER_SIZE = 16 * 1024 * 1024;
+static constexpr u32 INDEX_BUFFER_SIZE = 8 * 1024 * 1024;
+static constexpr u32 VERTEX_UNIFORM_BUFFER_SIZE = 4 * 1024 * 1024;
+static constexpr u32 FRAGMENT_UNIFORM_BUFFER_SIZE = 4 * 1024 * 1024;
+static constexpr u32 VERTEX_PUSH_CONSTANT_BUFFER_SIZE = 1024 * 1024;
+static constexpr u32 TEXTURE_UPLOAD_BUFFER_SIZE = 64 * 1024 * 1024;
+#else
 static constexpr u32 VERTEX_BUFFER_SIZE = 32 * 1024 * 1024;
 static constexpr u32 INDEX_BUFFER_SIZE = 16 * 1024 * 1024;
 static constexpr u32 VERTEX_UNIFORM_BUFFER_SIZE = 8 * 1024 * 1024;
 static constexpr u32 FRAGMENT_UNIFORM_BUFFER_SIZE = 8 * 1024 * 1024;
 static constexpr u32 VERTEX_PUSH_CONSTANT_BUFFER_SIZE = 1024 * 1024;
 static constexpr u32 TEXTURE_UPLOAD_BUFFER_SIZE = 128 * 1024 * 1024;
+#endif
 
 namespace ReplaceGL
 {
@@ -138,6 +153,8 @@ namespace Emulate_DSA
 	// Texture entry point
 	static void GLAPIENTRY BindTextureUnit(GLuint unit, GLuint texture)
 	{
+		if (unit < std::size(GLState::tex_unit))
+			GLState::tex_unit[unit] = texture;
 		glActiveTexture(GL_TEXTURE0 + unit);
 		glBindTexture(GL_TEXTURE_2D, texture);
 	}
@@ -364,6 +381,17 @@ bool GSDeviceOGL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 	if (m_is_gles && GLAD_GL_KHR_parallel_shader_compile)
 		glMaxShaderCompilerThreadsKHR(4);
 
+	pcsx2gs::prof::setRendererInfo(
+		m_is_gles ? "OpenGL ES" : "OpenGL",
+		reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+		reinterpret_cast<const char*>(glGetString(GL_VERSION)),
+		0u, 0u,
+		m_features.framebuffer_fetch,
+		true,
+		false,
+		m_has_clip_control,
+		m_features.vs_expand);
+
 	// because of fbo bindings below...
 	GLState::Clear();
 
@@ -415,7 +443,7 @@ bool GSDeviceOGL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 
 		m_vertex_stream_buffer = GLStreamBuffer::Create(GL_ARRAY_BUFFER, VERTEX_BUFFER_SIZE);
 		m_index_stream_buffer = GLStreamBuffer::Create(GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE);
-		m_expand_index_stream_buffer = GLStreamBuffer::Create(GL_ARRAY_BUFFER, INDEX_BUFFER_SIZE);
+		m_expand_index_stream_buffer = GLStreamBuffer::Create(GL_ARRAY_BUFFER, m_features.aa1 ? INDEX_BUFFER_SIZE : 4096);
 		m_vertex_uniform_stream_buffer = GLStreamBuffer::Create(GL_UNIFORM_BUFFER, VERTEX_UNIFORM_BUFFER_SIZE);
 		m_fragment_uniform_stream_buffer = GLStreamBuffer::Create(GL_UNIFORM_BUFFER, FRAGMENT_UNIFORM_BUFFER_SIZE);
 		m_vertex_push_constants_stream_buffer = GLStreamBuffer::Create(GL_UNIFORM_BUFFER, VERTEX_PUSH_CONSTANT_BUFFER_SIZE);
@@ -714,7 +742,15 @@ bool GSDeviceOGL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 	// gl_position.z could range from [0, 1]
 	// Change depth convention
 	if (GLAD_GL_VERSION_4_5 || GLAD_GL_ARB_clip_control)
+	{
 		glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+		m_has_clip_control = true;
+	}
+	else if (m_is_gles && GLAD_GL_EXT_clip_control && glClipControlEXT)
+	{
+		glClipControlEXT(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+		m_has_clip_control = true;
+	}
 
 	// ****************************************************************
 	// HW renderer shader
@@ -742,6 +778,47 @@ bool GSDeviceOGL::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 
 	if (!CreateImGuiProgram())
 		return false;
+
+	// Pre-warm previously seen TFX pipelines from the preloaded RAM shader cache before gameplay starts.
+	if (!GSConfig.DisableShaderCache && !EmuFolders::Cache.empty())
+	{
+		const std::string warm_path = Path::Combine(EmuFolders::Cache, "gl_warm.bin");
+		if (std::FILE* fp = std::fopen(warm_path.c_str(), "rb"))
+		{
+			u32 magic = 0;
+			u32 count = 0;
+			constexpr u32 kWarmMagic = 0x314D5747u; // "GWM1"
+			if (std::fread(&magic, sizeof(magic), 1, fp) == 1 && magic == kWarmMagic &&
+				std::fread(&count, sizeof(count), 1, fp) == 1 && count > 0 && count <= 4096u)
+			{
+				const auto warm_start = std::chrono::steady_clock::now();
+				u32 warmed = 0;
+				ProgramSelector psel{};
+				for (u32 i = 0; i < count; ++i)
+				{
+					if (std::fread(&psel, sizeof(psel), 1, fp) != 1)
+						break;
+					if (m_programs.find(psel) != m_programs.end())
+						continue;
+					const std::string vs(GetVSSource(psel.vs));
+					const std::string ps(GetPSSource(psel.ps));
+					GLProgram prog;
+					if (m_shader_cache.GetProgram(&prog, vs, ps, {}, false))
+					{
+						m_programs.emplace(psel, std::move(prog));
+						++warmed;
+					}
+				}
+#if defined(__ANDROID__)
+				const float warm_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - warm_start).count();
+				__android_log_print(ANDROID_LOG_INFO, "pcsx2-gs", "GLES warmup: preloaded %u/%u pipelines in %.1f ms",
+					warmed, count, warm_ms);
+#endif
+				(void)warmed;
+			}
+			std::fclose(fp);
+		}
+	}
 
 	m_gpu_pipeline_statistics_supported = (GLAD_GL_ARB_pipeline_statistics_query != 0);
 
@@ -815,6 +892,7 @@ bool GSDeviceOGL::CheckFeatures()
 	const char* const vendor = vendor_string ? vendor_string : "";
 	const char* const renderer = renderer_string ? renderer_string : "";
 	const bool is_mali = std::strstr(vendor, "ARM") || std::strstr(renderer, "Mali");
+	m_is_mali = is_mali;
 	if (std::strstr(vendor, "Advanced Micro Devices") || std::strstr(vendor, "ATI Technologies Inc.") ||
 		std::strstr(vendor, "ATI"))
 	{
@@ -904,7 +982,8 @@ bool GSDeviceOGL::CheckFeatures()
 
 	// Don't use PBOs when we don't have ARB_buffer_storage, orphaning buffers probably ends up worse than just
 	// using the normal texture update routines and letting the driver take care of it.
-	m_bugs.buggy_pbo = !GLAD_GL_VERSION_4_4 && !GLAD_GL_ARB_buffer_storage && !GLAD_GL_EXT_buffer_storage;
+	m_has_buffer_storage = GLAD_GL_VERSION_4_4 || GLAD_GL_ARB_buffer_storage || GLAD_GL_EXT_buffer_storage;
+	m_bugs.buggy_pbo = !m_has_buffer_storage;
 	if (m_bugs.buggy_pbo)
 		Console.Warning("GL: Not using PBOs for texture uploads because buffer_storage is unavailable.");
 
@@ -959,7 +1038,7 @@ bool GSDeviceOGL::CheckFeatures()
 	m_features.prefer_new_textures = false;
 	if (is_mali)
 		m_features.prefer_new_textures = true;
-	m_features.stencil_buffer = true;
+	m_features.stencil_buffer = !m_is_gles || !m_features.framebuffer_fetch;
 	m_features.test_and_sample_depth = true;
 	// Auto select chooses depth-as-rt as it appears to be more compatible across hardware.
 	m_features.depth_feedback = GSConfig.DepthFeedbackMode == GSDepthFeedbackMode::Depth;
@@ -969,7 +1048,7 @@ bool GSDeviceOGL::CheckFeatures()
 		m_features.depth_feedback |= GSConfig.DepthFeedbackMode == GSDepthFeedbackMode::Auto;
 	}
 
-	if (GLAD_GL_VERSION_4_3 || GLAD_GL_ARB_shader_storage_buffer_object)
+	if (GLAD_GL_VERSION_4_3 || GLAD_GL_ARB_shader_storage_buffer_object || (m_is_gles && GLAD_GL_ES_VERSION_3_1))
 	{
 		GLint max_vertex_ssbos = 0;
 		glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &max_vertex_ssbos);
@@ -994,6 +1073,30 @@ bool GSDeviceOGL::CheckFeatures()
 		m_rgba16_unorm_hw_blend = false;
 	else
 		m_rgba16_unorm_hw_blend = true;
+
+	if (m_is_gles)
+		m_rgba16_unorm_hw_blend = false; // Avoid non-core GL_RGBA16 ColorClip targets; use ColorHDR (RGBA16F)
+
+#if defined(__ANDROID__)
+	if (m_is_gles)
+	{
+		__android_log_print(ANDROID_LOG_INFO, "pcsx2-gs",
+			"GLES features: renderer='%s' ver='%s' clip_control=%d fbfetch_ext=%d fbfetch_arm=%d conservative_depth=%d norm16=%d buffer_storage=%d buggy_pbo=%d vs_expand=%d stencil=%d depth_fb=%d rgba16_blend=%d",
+			renderer,
+			reinterpret_cast<const char*>(glGetString(GL_VERSION)) ? reinterpret_cast<const char*>(glGetString(GL_VERSION)) : "",
+			GLAD_GL_EXT_clip_control ? 1 : 0,
+			GLAD_GL_EXT_shader_framebuffer_fetch ? 1 : 0,
+			GLAD_GL_ARM_shader_framebuffer_fetch ? 1 : 0,
+			GLAD_GL_EXT_conservative_depth ? 1 : 0,
+			GLAD_GL_EXT_texture_norm16 ? 1 : 0,
+			m_has_buffer_storage ? 1 : 0,
+			m_bugs.buggy_pbo ? 1 : 0,
+			m_features.vs_expand ? 1 : 0,
+			m_features.stencil_buffer ? 1 : 0,
+			m_features.depth_feedback ? 1 : 0,
+			m_rgba16_unorm_hw_blend ? 1 : 0);
+	}
+#endif
 
 	m_features.aa1 = GSConfig.HWAA1 && m_features.vs_expand && m_features.feedback_loops();
 
@@ -1120,24 +1223,57 @@ void GSDeviceOGL::SetSwapInterval()
 	if (m_window_info.type == WindowInfo::Type::Surfaceless)
 		return;
 
+#if defined(__ANDROID__)
+	// On Android SurfaceView, Mailbox maps cleanly to swap interval 0 (no blocking wait inside eglSwapBuffers).
+	const s32 interval = (m_vsync_mode == GSVSyncMode::FIFO) ? 1 : 0;
+#else
 	// OpenGL does not support mailbox, only effectively FIFO.
 	// Fall back to manual throttling in this case.
 	m_vsync_mode = (m_vsync_mode == GSVSyncMode::Mailbox) ? GSVSyncMode::FIFO : m_vsync_mode;
 
 	// Window framebuffer has to be bound to call SetSwapInterval.
 	const s32 interval = static_cast<s32>(m_vsync_mode == GSVSyncMode::FIFO);
+#endif
 	GLint current_fbo = 0;
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &current_fbo);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 
 	if (!m_gl_context->SetSwapInterval(interval))
 		WARNING_LOG("GL: Failed to set swap interval to {}", interval);
+#if defined(__ANDROID__)
+	else
+		__android_log_print(ANDROID_LOG_INFO, "pcsx2-gs", "GLES SetSwapInterval: mode=%d interval=%d",
+			static_cast<int>(m_vsync_mode), interval);
+#endif
 
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, current_fbo);
 }
 
 void GSDeviceOGL::DestroyResources()
 {
+	if (!GSConfig.DisableShaderCache && !EmuFolders::Cache.empty() && !m_programs.empty())
+	{
+		const std::string warm_path = Path::Combine(EmuFolders::Cache, "gl_warm.bin");
+		if (std::FILE* fp = std::fopen(warm_path.c_str(), "wb"))
+		{
+			constexpr u32 kWarmMagic = 0x314D5747u; // "GWM1"
+			const u32 count = static_cast<u32>(std::min<size_t>(m_programs.size(), 4096u));
+			std::fwrite(&kWarmMagic, sizeof(kWarmMagic), 1, fp);
+			std::fwrite(&count, sizeof(count), 1, fp);
+			u32 written = 0;
+			for (const auto& [psel, prog] : m_programs)
+			{
+				(void)prog;
+				if (written >= count)
+					break;
+				std::fwrite(&psel, sizeof(psel), 1, fp);
+				++written;
+			}
+			std::fclose(fp);
+		}
+	}
+
+	m_shader_cache.FlushPendingBinaries();
 	m_shader_cache.Close();
 
 	if (m_palette_ss != 0)
@@ -1186,8 +1322,8 @@ void GSDeviceOGL::DestroyResources()
 	m_vertex_push_constants_stream_buffer.reset();
 
 	glBindVertexArray(0);
-	if (m_expand_ibo != 0)
-		glDeleteVertexArrays(1, &m_expand_ibo);
+	if (m_expand_vao != 0)
+		glDeleteVertexArrays(1, &m_expand_vao);
 	if (m_vao != 0)
 		glDeleteVertexArrays(1, &m_vao);
 	if (m_dummy_vao != 0)
@@ -1313,7 +1449,55 @@ void GSDeviceOGL::EndPresent()
 	if (m_gpu_timing_enabled)
 		PopTimestampQuery();
 
+	const bool dpGl = pcsx2gs::prof::active();
+	const auto dpSwapT0 = dpGl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	m_gl_context->SwapBuffers();
+	if (dpGl)
+	{
+		pcsx2gs::prof::recordPhaseNs(pcsx2gs::prof::kPhasePresent,
+			static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - dpSwapT0).count()));
+		const GLenum err = glGetError();
+		if (err != GL_NO_ERROR)
+			pcsx2gs::prof::recordGlError(static_cast<uint32_t>(err));
+	}
+
+	static std::chrono::steady_clock::time_point s_last_present{};
+	static u32 s_last_warm_saved_count = 0;
+	const auto now = std::chrono::steady_clock::now();
+	const float frame_ms = s_last_present.time_since_epoch().count()
+		? std::chrono::duration<float, std::milli>(now - s_last_present).count()
+		: 0.0f;
+	s_last_present = now;
+
+	// Defer glGetProgramBinary off active combat draws: drain at most 2 per light frame.
+	if (frame_ms > 0.0f && frame_ms < 10.0f)
+	{
+		m_shader_cache.DrainPendingBinaries(2);
+		// Periodically snapshot gl_warm.bin when new programs accumulate so even force-killed sessions keep warm list.
+		if (!GSConfig.DisableShaderCache && !EmuFolders::Cache.empty() &&
+			m_programs.size() >= s_last_warm_saved_count + 16u)
+		{
+			s_last_warm_saved_count = static_cast<u32>(m_programs.size());
+			const std::string warm_path = Path::Combine(EmuFolders::Cache, "gl_warm.bin");
+			if (std::FILE* fp = std::fopen(warm_path.c_str(), "wb"))
+			{
+				constexpr u32 kWarmMagic = 0x314D5747u; // "GWM1"
+				const u32 count = static_cast<u32>(std::min<size_t>(m_programs.size(), 4096u));
+				std::fwrite(&kWarmMagic, sizeof(kWarmMagic), 1, fp);
+				std::fwrite(&count, sizeof(count), 1, fp);
+				u32 written = 0;
+				for (const auto& [psel, prog] : m_programs)
+				{
+					(void)prog;
+					if (written >= count)
+						break;
+					std::fwrite(&psel, sizeof(psel), 1, fp);
+					++written;
+				}
+				std::fclose(fp);
+			}
+		}
+	}
 
 	if (m_gpu_timing_enabled)
 		KickTimestampQuery();
@@ -1356,7 +1540,10 @@ void GSDeviceOGL::PopTimestampQuery()
 
 		u64 result = 0;
 		glGetQueryObjectui64v(m_timestamp_queries[m_read_timestamp_query], GL_QUERY_RESULT, &result);
-		m_accumulated_gpu_time += static_cast<float>(static_cast<double>(result) / 1000000.0);
+		const double ms = static_cast<double>(result) / 1000000.0;
+		m_accumulated_gpu_time += static_cast<float>(ms);
+		if (pcsx2gs::prof::active())
+			pcsx2gs::prof::recordGpuFrameMs(ms);
 		m_read_timestamp_query = (m_read_timestamp_query + 1) % NUM_TIMESTAMP_QUERIES;
 		m_waiting_timestamp_queries--;
 	}
@@ -1587,11 +1774,11 @@ void GSDeviceOGL::CommitClear(GSTexture* t, bool use_write_fbo)
 
 	if (T->GetState() == GSTexture::State::Invalidated)
 	{
-		if (GLAD_GL_VERSION_4_3)
+		if (GLAD_GL_VERSION_4_3 || (m_is_gles && GLAD_GL_ES_VERSION_3_0))
 		{
 			if (T->IsDepthStencil())
 			{
-				const GLenum attachments[] = {GL_DEPTH_STENCIL_ATTACHMENT};
+				const GLenum attachments[] = {static_cast<GLenum>(m_features.framebuffer_fetch ? GL_DEPTH_ATTACHMENT : GL_DEPTH_STENCIL_ATTACHMENT)};
 				glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, std::size(attachments), attachments);
 			}
 			else
@@ -1807,7 +1994,7 @@ std::string GSDeviceOGL::GenGlslHeader(const std::string_view entry, GLenum type
 	else
 		header += "#define HAS_FRAMEBUFFER_FETCH 0\n";
 
-	if (m_is_gles && GLAD_GL_EXT_conservative_depth)
+	if (m_is_gles && GLAD_GL_EXT_conservative_depth && !m_is_mali && m_has_clip_control)
 	{
 		header += "#extension GL_EXT_conservative_depth : enable\n";
 		header += "#define PS_HAS_CONSERVATIVE_DEPTH 1\n";
@@ -1843,7 +2030,7 @@ std::string GSDeviceOGL::GenGlslHeader(const std::string_view entry, GLenum type
 		header += "#define DEPTH_FEEDBACK_SUPPORT 2\n"; // Depth as RT
 	}
 
-	if (!m_is_gles && (GLAD_GL_VERSION_4_5 || GLAD_GL_ARB_clip_control))
+	if (m_has_clip_control)
 		header += "#define HAS_CLIP_CONTROL 1\n";
 	else
 		header += "#define HAS_CLIP_CONTROL 0\n";
@@ -2046,7 +2233,9 @@ void GSDeviceOGL::CopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r
 	else
 	{
 		const bool draw_in_depth = sTex->IsDepthStencil();
-		const GLenum attachment = draw_in_depth ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0;
+		const GLenum attachment = draw_in_depth
+			? (m_features.framebuffer_fetch ? GL_DEPTH_ATTACHMENT : GL_DEPTH_STENCIL_ATTACHMENT)
+			: GL_COLOR_ATTACHMENT0;
 
 		// Bind attachments.
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, m_fbo_read);
@@ -2600,6 +2789,8 @@ void GSDeviceOGL::IASetVertexBuffer(const void* vertices, size_t count, size_t a
 	m_vertex.start = res.index_aligned * align_multiplier;
 	m_vertex.count = count;
 	m_vertex_stream_buffer->Unmap(size);
+	if (m_features.vs_expand && !m_has_buffer_storage && size > 0)
+		glBindBufferRange(GL_SHADER_STORAGE_BUFFER, g_vs_vb_index, m_vertex_stream_buffer->GetGLBufferId(), 0, size);
 }
 
 void GSDeviceOGL::SetIndexBuffer(std::unique_ptr<GLStreamBuffer>& buffer, const void* index, size_t count)
@@ -3012,6 +3203,43 @@ void GSDeviceOGL::OMSetRenderTargets(GSTexture* rt, GSTexture* ds_as_rt, GSTextu
 	else
 		OMAttachDs();
 
+	if (m_is_gles && (rt_changed || ds_as_rt_changed || ds_changed) && (rt || ds_as_rt || ds))
+	{
+		static u32 s_glesFboDiagCount = 0;
+		static u32 s_glesMismatchChecks = 0;
+		const bool size_mismatch = rt && ds && rt->GetSize() != ds->GetSize();
+		if ((size_mismatch && s_glesMismatchChecks < 4) || s_glesFboDiagCount < 8)
+		{
+			if (size_mismatch)
+				++s_glesMismatchChecks;
+			const GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+			if (status != GL_FRAMEBUFFER_COMPLETE)
+			{
+				if (s_glesFboDiagCount < 8)
+				{
+					Console.ErrorFmt("GLES: Incomplete FBO (status=0x{:x}) rt={}x{} ds={}x{}",
+						status,
+						rt ? rt->GetWidth() : 0, rt ? rt->GetHeight() : 0,
+						ds ? ds->GetWidth() : 0, ds ? ds->GetHeight() : 0);
+					++s_glesFboDiagCount;
+				}
+				if (size_mismatch)
+				{
+					OMAttachDs();
+					GLState::ds_written = false;
+				}
+			}
+			else if (s_glesFboDiagCount < 8)
+			{
+				if (const GLenum err = glGetError(); err != GL_NO_ERROR)
+				{
+					Console.ErrorFmt("GLES: glGetError=0x{:x} in OMSetRenderTargets", err);
+					++s_glesFboDiagCount;
+				}
+			}
+		}
+	}
+
 	if (rt || ds_as_rt || ds)
 	{
 		const GSVector2i size = rt ? rt->GetSize() : (ds_as_rt ? ds_as_rt->GetSize() : ds->GetSize());
@@ -3054,11 +3282,25 @@ void GSDeviceOGL::SetupPipeline(const ProgramSelector& psel)
 		return;
 	}
 
+#if defined(__ANDROID__)
+	const auto compile_start = std::chrono::steady_clock::now();
+#endif
 	const std::string vs(GetVSSource(psel.vs));
 	const std::string ps(GetPSSource(psel.ps));
 
 	GLProgram prog;
-	m_shader_cache.GetProgram(&prog, vs, ps);
+	m_shader_cache.GetProgram(&prog, vs, ps, {}, true);
+#if defined(__ANDROID__)
+	const float compile_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - compile_start).count();
+	if (compile_ms >= 10.0f)
+	{
+		__android_log_print(ANDROID_LOG_WARN, "pcsx2-gs",
+			"GLES shader stall: %.1f ms (vs=0x%x ps_lo=0x%llx ps_hi=0x%llx)",
+			compile_ms, psel.vs.key,
+			static_cast<unsigned long long>(psel.ps.key_lo),
+			static_cast<unsigned long long>(psel.ps.key_hi));
+	}
+#endif
 	it = m_programs.emplace(psel, std::move(prog)).first;
 	it->second.Bind();
 }

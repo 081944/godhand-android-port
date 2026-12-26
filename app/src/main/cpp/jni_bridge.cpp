@@ -13,12 +13,14 @@
 #include <cctype>
 #include <unistd.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
 #include "ps2_host_backend.h"
 #include "godhand/game_disc.h"
 #include "godhand/godhand_perf.h"
 #include "src/godhand/cheats_engine.h"
+#include "src/godhand/crash_logger.h"
 #include "src/godhand/save_state_manager.h"
 #include "src/godhand/frame_patches.h"
 #include "src/godhand/function_hooks.h"
@@ -26,6 +28,7 @@
 #include "src/godhand/mod_file_layer.h"
 #include "godhand_patches_mobile.h"
 #include "runtime/gs/gs_pcsx2_backend.h"
+#include "pcsx2gs_api.h"
 #include "runtime/ps2_cd_image.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "GodHandRecomp", __VA_ARGS__)
@@ -441,6 +444,27 @@ Java_com_owaissseeee_godhand_NativeBridge_setAudioConfig(
     LOGI("NativeBridge: audio buffer size set to %d frames, scheduling=%d", bufSize, schedulingIdx);
 }
 
+#if defined(GODHAND_PGO_GEN)
+extern "C" void __llvm_profile_set_filename(const char* name) __attribute__((weak));
+extern "C" int __llvm_profile_write_file(void) __attribute__((weak));
+namespace {
+    std::mutex g_pgoMutex;
+    std::string g_pgoCacheDir;
+    std::string g_pgoExternalDir;
+    void flushPgoProfileLocked() {
+        const std::string& targetDir = !g_pgoExternalDir.empty() ? g_pgoExternalDir : g_pgoCacheDir;
+        if (__llvm_profile_set_filename && !targetDir.empty()) {
+            const std::string outPath = targetDir + "/godhand_pgo_%p.profraw";
+            __llvm_profile_set_filename(outPath.c_str());
+        }
+        if (__llvm_profile_write_file) {
+            const int rc = __llvm_profile_write_file();
+            LOGI("GodHand IRPGO: flushed profile in %s (rc=%d)", targetDir.c_str(), rc);
+        }
+    }
+}
+#endif
+
 JNIEXPORT void JNICALL
 Java_com_owaissseeee_godhand_NativeBridge_setGameCacheDirectory(
     JNIEnv* env, jobject /*thiz*/, jstring pathStr)
@@ -449,6 +473,18 @@ Java_com_owaissseeee_godhand_NativeBridge_setGameCacheDirectory(
         const char* p = env->GetStringUTFChars(pathStr, nullptr);
         if (p) {
             godhand_set_explicit_cache_dir(p);
+            godhand_crash_logger_init(p);
+#if defined(GODHAND_PGO_GEN)
+            {
+                std::lock_guard<std::mutex> lock(g_pgoMutex);
+                g_pgoCacheDir = p;
+                const std::string& targetDir = !g_pgoExternalDir.empty() ? g_pgoExternalDir : g_pgoCacheDir;
+                if (__llvm_profile_set_filename && !targetDir.empty()) {
+                    const std::string outPath = targetDir + "/godhand_pgo_%p.profraw";
+                    __llvm_profile_set_filename(outPath.c_str());
+                }
+            }
+#endif
             env->ReleaseStringUTFChars(pathStr, p);
         }
     }
@@ -528,6 +564,12 @@ Java_com_owaissseeee_godhand_NativeBridge_onSurfaceDestroyed(
     JNIEnv* /*env*/, jobject /*thiz*/)
 {
     LOGI("NativeBridge: onSurfaceDestroyed called");
+#if defined(GODHAND_PGO_GEN)
+    {
+        std::lock_guard<std::mutex> lock(g_pgoMutex);
+        flushPgoProfileLocked();
+    }
+#endif
     ANativeWindow* old_win = g_native_window.exchange(nullptr);
     if (old_win) {
         ANativeWindow_release(old_win);
@@ -591,7 +633,18 @@ Java_com_owaissseeee_godhand_NativeBridge_getPerformanceStats(
 extern "C" {
 void godhand_set_resolution_scale(float scale);
 void godhand_set_aspect_ratio(int aspectIdx);
+void godhand_set_graphics_option(const char* key, const char* value);
 int godhand_get_device_tier();
+void godhand_deep_prof_set_enabled(bool enabled, uint32_t flags);
+bool godhand_deep_prof_is_enabled();
+void godhand_deep_prof_reset();
+bool godhand_deep_prof_get_summary(char* outBuf, size_t outSize);
+bool godhand_deep_prof_export(const char* stagingDir,
+                              const char* deviceInfoJson,
+                              const char* symbolsCsvPath,
+                              const char* logcatPath,
+                              const char* spikeLogPath,
+                              const char* crashLogPath);
 }
 
 JNIEXPORT jint JNICALL
@@ -646,7 +699,9 @@ JNIEXPORT void JNICALL
 Java_com_owaissseeee_godhand_NativeBridge_setUltraPotatoMode(
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled)
 {
-    godhand::setUltraPotatoMode(enabled == JNI_TRUE);
+    const bool on = (enabled == JNI_TRUE);
+    setenv("PS2X_ULTRA_POTATO", on ? "1" : "0", 1);
+    godhand::setUltraPotatoMode(on);
 }
 
 JNIEXPORT void JNICALL
@@ -656,6 +711,137 @@ Java_com_owaissseeee_godhand_NativeBridge_setAspectRatio(
     setenv("GODHAND_ASPECT_RATIO_IDX", std::to_string(aspectIdx).c_str(), 1);
     godhand_set_aspect_ratio(aspectIdx);
     godhand::mobile::setAspectMode(aspectIdx);
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setPgoExternalDirectory(
+    JNIEnv* env, jobject /*thiz*/, jstring dirPath)
+{
+#if defined(GODHAND_PGO_GEN)
+    if (!env || !dirPath) return;
+    const char* p = env->GetStringUTFChars(dirPath, nullptr);
+    if (p && *p) {
+        std::lock_guard<std::mutex> lock(g_pgoMutex);
+        g_pgoExternalDir = p;
+        if (__llvm_profile_set_filename) {
+            const std::string outPath = g_pgoExternalDir + "/godhand_pgo_%p.profraw";
+            __llvm_profile_set_filename(outPath.c_str());
+        }
+        LOGI("GodHand IRPGO: external profile directory set to %s", p);
+    }
+    if (p) env->ReleaseStringUTFChars(dirPath, p);
+#else
+    (void)env;
+    (void)dirPath;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_flushPgoProfile(
+    JNIEnv* env, jobject /*thiz*/, jstring outPath)
+{
+#if defined(GODHAND_PGO_GEN)
+    if (!env || !outPath) return;
+    const char* pathChars = env->GetStringUTFChars(outPath, nullptr);
+    if (pathChars && *pathChars) {
+        std::lock_guard<std::mutex> lock(g_pgoMutex);
+        if (__llvm_profile_set_filename) {
+            __llvm_profile_set_filename(pathChars);
+        }
+        const int rc = __llvm_profile_write_file ? __llvm_profile_write_file() : -1;
+        LOGI("GodHand IRPGO: flushed profile to %s (rc=%d)", pathChars, rc);
+    }
+    if (pathChars) {
+        env->ReleaseStringUTFChars(outPath, pathChars);
+    }
+#else
+    (void)env;
+    (void)outPath;
+#endif
+}
+
+extern "C" void godhand_flush_shader_cache(bool syncWait);
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_flushShaderCache(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean syncWait)
+{
+    godhand_flush_shader_cache(syncWait == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_warmVulkanShaders(
+    JNIEnv* env, jobject /*thiz*/, jstring resourcesDir, jstring cacheDir,
+    jint resScaleIdx, jboolean ultraPotato, jobject progressListener)
+{
+    const char* resChars = resourcesDir ? env->GetStringUTFChars(resourcesDir, nullptr) : nullptr;
+    const char* cacheChars = cacheDir ? env->GetStringUTFChars(cacheDir, nullptr) : nullptr;
+    std::string resStr = resChars ? resChars : "";
+    std::string cacheStr = cacheChars ? cacheChars : "";
+    if (resChars) env->ReleaseStringUTFChars(resourcesDir, resChars);
+    if (cacheChars) env->ReleaseStringUTFChars(cacheDir, cacheChars);
+
+    const bool up = (ultraPotato == JNI_TRUE);
+    static const float s_scales[] = { 0.5f, 0.75f, 1.0f, 2.0f, 3.0f, 4.0f };
+    int idx = static_cast<int>(resScaleIdx);
+    if (!up && idx == 0) idx = 1;
+    idx = std::clamp(idx, 0, 5);
+    char scaleBuf[16];
+    std::snprintf(scaleBuf, sizeof(scaleBuf), "%.2f", s_scales[idx]);
+    setenv("PS2X_GS_SCALE", scaleBuf, 1);
+    setenv("PS2X_ULTRA_POTATO", up ? "1" : "0", 1);
+    godhand::setUltraPotatoMode(up);
+
+    struct WarmCbCtx {
+        JNIEnv* env;
+        jobject listener;
+        jmethodID mid;
+        int lastPct;
+    } ctx{env, progressListener, nullptr, -1};
+
+    if (progressListener) {
+        jclass cls = env->GetObjectClass(progressListener);
+        if (cls) {
+            ctx.mid = env->GetMethodID(cls, "onNativeProgress", "(ILjava/lang/String;Ljava/lang/String;)V");
+            env->DeleteLocalRef(cls);
+        }
+    }
+
+    auto cb = [](int done, int total, void* user) {
+        auto* c = static_cast<WarmCbCtx*>(user);
+        if (!c || !c->listener || !c->mid) return;
+        const int pct = (total > 0) ? std::min(100, std::max(0, (done * 100) / total)) : 100;
+        if (pct == c->lastPct && done < total) return;
+        c->lastPct = pct;
+        char buf[128];
+        if (total > 0) {
+            std::snprintf(buf, sizeof(buf), "Compiling Vulkan TFX pipelines (%d / %d)...", done, total);
+        } else {
+            std::snprintf(buf, sizeof(buf), "Vulkan pipelines ready");
+        }
+        jstring jStage = c->env->NewStringUTF("Vulkan Shader Warm-Up");
+        jstring jLog = c->env->NewStringUTF(buf);
+        c->env->CallVoidMethod(c->listener, c->mid, pct, jStage, jLog);
+        if (jStage) c->env->DeleteLocalRef(jStage);
+        if (jLog) c->env->DeleteLocalRef(jLog);
+    };
+
+    const int ok = pcsx2gs_warm_vulkan(resStr.c_str(), cacheStr.c_str(), cb, &ctx);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_onTrimMemory(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint level)
+{
+#if defined(__ANDROID__) && defined(M_PURGE)
+    // Trim unused allocator arenas under Android memory pressure without evicting active GS/VRAM state.
+    if (level >= 10 /* TRIM_MEMORY_RUNNING_LOW / UI_HIDDEN+ */) {
+        mallopt(M_PURGE, 0);
+    }
+#else
+    (void)level;
+#endif
 }
 
 JNIEXPORT void JNICALL
@@ -671,6 +857,107 @@ Java_com_owaissseeee_godhand_NativeBridge_setFpsMode(
 {
     godhand::mobile::setFpsMode(fpsIdx);
     LOGI("NativeBridge: Target FPS mode set to %d (%s)", fpsIdx, (fpsIdx == 1) ? "60 FPS" : "30 FPS");
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setGraphicsOption(
+    JNIEnv* env, jobject /*thiz*/, jstring key, jstring value)
+{
+    if (!env || !key || !value) return;
+    const char* k = env->GetStringUTFChars(key, nullptr);
+    const char* v = env->GetStringUTFChars(value, nullptr);
+    if (k && v) {
+        godhand_set_graphics_option(k, v);
+    }
+    if (k) env->ReleaseStringUTFChars(key, k);
+    if (v) env->ReleaseStringUTFChars(value, v);
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setSmokeFilterMode(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint mode)
+{
+    godhand::setSmokeFilterMode(static_cast<int>(mode));
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setCharacterDetailEnabled(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled)
+{
+    godhand::setCharacterDetailEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setDeepProfilerEnabled(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled, jint flags)
+{
+    godhand_deep_prof_set_enabled(enabled == JNI_TRUE, static_cast<uint32_t>(flags));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_isDeepProfilerEnabled(
+    JNIEnv* /*env*/, jobject /*thiz*/)
+{
+    return godhand_deep_prof_is_enabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_resetDeepProfiler(
+    JNIEnv* /*env*/, jobject /*thiz*/)
+{
+    godhand_deep_prof_reset();
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setDeepProfilerMissingVuDir(
+    JNIEnv* env, jobject /*thiz*/, jstring dirStr)
+{
+    if (!env || !dirStr) return;
+    const char* dir = env->GetStringUTFChars(dirStr, nullptr);
+    if (dir) {
+        extern void godhand_deep_prof_set_vu_dir(const char* dir);
+        godhand_deep_prof_set_vu_dir(dir);
+        env->ReleaseStringUTFChars(dirStr, dir);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_getDeepProfilerSummary(
+    JNIEnv* env, jobject /*thiz*/)
+{
+    if (!env) return nullptr;
+    char buf[512]{};
+    if (!godhand_deep_prof_get_summary(buf, sizeof(buf))) return nullptr;
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_exportDeepProfile(
+    JNIEnv* env, jobject /*thiz*/,
+    jstring stagingDir, jstring deviceJson, jstring symbolsCsv,
+    jstring logcatPath, jstring spikeLogPath, jstring crashLogPath)
+{
+    if (!env || !stagingDir) return JNI_FALSE;
+    auto getStr = [&](jstring js) -> const char* {
+        return js ? env->GetStringUTFChars(js, nullptr) : nullptr;
+    };
+    auto relStr = [&](jstring js, const char* cs) {
+        if (js && cs) env->ReleaseStringUTFChars(js, cs);
+    };
+    const char* sDir = getStr(stagingDir);
+    const char* sDev = getStr(deviceJson);
+    const char* sSym = getStr(symbolsCsv);
+    const char* sLog = getStr(logcatPath);
+    const char* sSpk = getStr(spikeLogPath);
+    const char* sCrs = getStr(crashLogPath);
+    const bool ok = godhand_deep_prof_export(sDir, sDev, sSym, sLog, sSpk, sCrs);
+    relStr(stagingDir, sDir);
+    relStr(deviceJson, sDev);
+    relStr(symbolsCsv, sSym);
+    relStr(logcatPath, sLog);
+    relStr(spikeLogPath, sSpk);
+    relStr(crashLogPath, sCrs);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -727,6 +1014,41 @@ extern "C" {
     bool godhand_perf_get_last_spike_report(char* outBuf, size_t outSize);
     bool godhand_perf_get_session_spike_log(char* outBuf, size_t outSize);
     void godhand_perf_clear_session_spike_log();
+    void godhand_perf_log_note(const char* note);
+    void godhand_reassert_thread_affinities();
+    void godhand_set_emulation_paused(bool paused);
+    void ps2_async_vif_set_queue_limits(uint32_t maxQueuedJobs, uint32_t maxQueuedGifBytes);
+    uint32_t ps2_async_vif_get_queue_depth();
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setEmulationPaused(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean paused)
+{
+    godhand_set_emulation_paused(paused == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_reassertThreadAffinities(
+    JNIEnv* /*env*/, jobject /*thiz*/)
+{
+    godhand_reassert_thread_affinities();
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setAsyncVifQueueLimits(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint maxJobs, jint maxGifBytes)
+{
+    const uint32_t jobs = maxJobs > 0 ? static_cast<uint32_t>(maxJobs) : 1u;
+    const uint32_t bytes = maxGifBytes > 65536 ? static_cast<uint32_t>(maxGifBytes) : 65536u;
+    ps2_async_vif_set_queue_limits(jobs, bytes);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_getAsyncVifQueueDepth(
+    JNIEnv* /*env*/, jobject /*thiz*/)
+{
+    return static_cast<jint>(ps2_async_vif_get_queue_depth());
 }
 
 JNIEXPORT void JNICALL
@@ -758,7 +1080,12 @@ JNIEXPORT jstring JNICALL
 Java_com_owaissseeee_godhand_NativeBridge_getSessionSpikeLog(
     JNIEnv* env, jobject /*thiz*/)
 {
-    std::vector<char> buf(65536, 0);
+#if defined(GODHAND_PGO_GEN)
+    constexpr size_t kLogReadSize = 262144;
+#else
+    constexpr size_t kLogReadSize = 65536;
+#endif
+    std::vector<char> buf(kLogReadSize, 0);
     if (godhand_perf_get_session_spike_log(buf.data(), buf.size())) {
         return env->NewStringUTF(buf.data());
     }
@@ -766,10 +1093,52 @@ Java_com_owaissseeee_godhand_NativeBridge_getSessionSpikeLog(
 }
 
 JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_logDiagNote(
+    JNIEnv* env, jobject /*thiz*/, jstring noteStr)
+{
+    if (!noteStr) return;
+    const char* utf = env->GetStringUTFChars(noteStr, nullptr);
+    if (utf) {
+        godhand_perf_log_note(utf);
+        env->ReleaseStringUTFChars(noteStr, utf);
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_owaissseeee_godhand_NativeBridge_clearSessionSpikeLog(
     JNIEnv* /*env*/, jobject /*thiz*/)
 {
     godhand_perf_clear_session_spike_log();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_getCrashLog(
+    JNIEnv* env, jobject /*thiz*/)
+{
+    std::vector<char> buf(65536, 0);
+    if (godhand_crash_logger_read(buf.data(), buf.size())) {
+        return env->NewStringUTF(buf.data());
+    }
+    return nullptr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_clearCrashLog(
+    JNIEnv* /*env*/, jobject /*thiz*/)
+{
+    godhand_crash_logger_clear();
+}
+
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_recordCrashLog(
+    JNIEnv* env, jobject /*thiz*/, jstring textStr)
+{
+    if (!textStr) return;
+    const char* txt = env->GetStringUTFChars(textStr, nullptr);
+    if (txt) {
+        godhand_crash_logger_append(txt);
+        env->ReleaseStringUTFChars(textStr, txt);
+    }
 }
 
 // -------------------------------------------------------------
@@ -895,10 +1264,15 @@ Java_com_owaissseeee_godhand_NativeBridge_getActiveMenuState(
     return static_cast<jint>(godhand::menu_touch::getActiveMenuState());
 }
 
+extern "C" void ps2xAndroidReportVsyncNs(int64_t frameTimeNanos) noexcept;
+
 JNIEXPORT jlong JNICALL
 Java_com_owaissseeee_godhand_NativeBridge_pollFrameState(
-    JNIEnv* /*env*/, jobject /*thiz*/, jboolean canRumble)
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean canRumble, jlong vsyncFrameTimeNanos)
 {
+    if (vsyncFrameTimeNanos > 0) {
+        ps2xAndroidReportVsyncNs(static_cast<int64_t>(vsyncFrameTimeNanos));
+    }
     const uint64_t menuBits = static_cast<uint64_t>(godhand::menu_touch::getActiveMenuState()) & 0x1FFFFFull;
     const uint64_t rumbleBits = (canRumble == JNI_TRUE)
                                     ? (static_cast<uint64_t>(ps2_host_input::getPrimaryVibrationState()) & 0xFFFFull)

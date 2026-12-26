@@ -3,6 +3,8 @@
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_backend_state.h"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -48,6 +50,12 @@ public:
     void RawGif(const uint8_t *data, uint32_t sizeBytes) override;
     void VSync(const GSVSyncRegs &regs) override;
     void GsReset() override;
+    void NativeDrawBegin(const NativeDraw &draw) override;
+    void NativeDrawRaw(const uint8_t *side, uint32_t bytes, const NativeDraw &draw) override;
+    void NativeDrawEnd() override;
+
+    static uint32_t PendingVSyncCount() noexcept;
+    static void WaitPendingVSyncBelow(uint32_t maxPending, std::chrono::microseconds timeout) noexcept;
 
     bool ExportState(GSBackendState &out) override;
     bool ImportState(const GSBackendState &state) override;
@@ -72,6 +80,8 @@ private:
         RawGif,
         VSync,
         GsReset,
+        NativeDrawBegin,
+        NativeDrawEnd,
     };
 
     void Enqueue(Op op, const void *payload, uint32_t size);

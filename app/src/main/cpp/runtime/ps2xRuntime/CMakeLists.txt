@@ -419,11 +419,13 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_swizzle.cpp
     src/lib/gs/gs_cpu_raster.cpp
     src/lib/gs/gs_band_pool.cpp
+    src/lib/gs/gs_frame_list.cpp
     src/lib/gs/gpu/gs_gl.cpp
     src/lib/gs/gpu/gs_gpu_backend.cpp
     src/lib/gs/gpu/gs_gpu_shaders.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_async_vif.cpp
+    src/lib/deep_profiler.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_host_input.cpp

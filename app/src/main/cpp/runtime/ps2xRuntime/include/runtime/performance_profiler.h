@@ -24,11 +24,18 @@ struct FrameSpikeRecord {
 
 // Global lock-free telemetry primitives
 extern std::atomic<uint32_t> g_perfLastActiveGuestPc;
+extern std::atomic<uint32_t> g_perfLastSchedulerPc;
+extern std::atomic<int32_t> g_perfCurrentEeThreadId;
 extern std::atomic<uint64_t> g_perfAccumEeIdleCycles;
 extern std::atomic<float> g_perfLastEeWorkMs;
 extern std::atomic<float> g_perfLastEeIdleMs;
 extern std::atomic<int64_t> g_perfFrameStartNs;
+extern std::atomic<uint64_t> g_perfHostWaitNs;
 extern std::atomic<bool> g_perfSpikeLoggingEnabled;
+extern std::atomic<bool> g_perfEmulationPaused;
+extern std::atomic<bool> g_perfEeResetAfterPause;
+
+void godhand_set_emulation_paused(bool paused);
 
 // Subsystem telemetry query hooks
 uint32_t ps2_async_vif_get_queue_depth();
@@ -51,6 +58,7 @@ bool godhand_perf_get_last_spike_report(char *outBuf, size_t outSize);
 // Retrieves the persistent session history of all major frame drops since boot
 bool godhand_perf_get_session_spike_log(char *outBuf, size_t outSize);
 void godhand_perf_clear_session_spike_log();
+void godhand_perf_log_note(const char *note);
 
 #ifdef __cplusplus
 }

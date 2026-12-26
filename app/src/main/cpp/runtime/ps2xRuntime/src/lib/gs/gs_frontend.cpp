@@ -1,12 +1,20 @@
+#include "runtime/gs/gs_frame_list.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/ps2_native_draw.h"
+#include "runtime/ps2_native_screen.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_recording.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_async_vif.h"
+#include "runtime/deep_profiler.h"
 #include <atomic>
+#include <chrono>
 #include <vector>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include <mutex>
 #include <deque>
 #include <algorithm>
@@ -36,13 +44,35 @@ namespace
     {
         bool active = false;
         std::deque<std::vector<uint8_t>> queue;
+        size_t queuedBytes = 0u;
+        size_t peakBytes = 0u;
+        int64_t stallSinceNs = 0;
+        uint64_t stallCount = 0u;
+        uint64_t forcedReleases = 0u;
         GS *owner = nullptr;
         GSRegisters *regs = nullptr; // owner's privileged registers (CSR), for ps2xGsStallNeedsRelease
     };
     GsSignalStall g_stall;
+    std::atomic<bool> g_stallActiveFast{false};
     std::mutex g_stallMutex;
     thread_local bool t_stallReplaying = false;
     thread_local bool t_stalledAgain = false;
+    thread_local bool t_forceDrain = false;
+
+    int64_t gsStallNowNs() noexcept
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+#if defined(__ANDROID__)
+    constexpr size_t kMaxStallQueueBytes = 8u * 1024u * 1024u;  // 8 MB hard safety cap on mobile
+    constexpr int64_t kMaxStallDurationNs = 400000000LL;        // 400 ms hard safety cap on mobile
+#else
+    constexpr size_t kMaxStallQueueBytes = 64u * 1024u * 1024u; // 64 MB hard safety cap
+    constexpr int64_t kMaxStallDurationNs = 2000000000LL;       // 2000 ms hard safety cap (avoid false triggers on hitches)
+#endif
 
     bool gsSignalStallEnabled()
     {
@@ -62,6 +92,7 @@ namespace
 }
 
 void ps2xGsReleaseStall();
+bool ps2xGsReadbackServing();
 
 // GIF tag continuation. The GIF keeps a tag's remaining NLOOP across DMA transfers: games build long REGLIST/PACKED
 // packets in a scratchpad double buffer and send them in chunks where only the first chunk carries the GIFtag
@@ -321,6 +352,37 @@ namespace
                                     { return true; });
     }
 
+    // Raw GIF back end (pcsx2gs draws from the bytes): the front end follows the stream only for what the runtime
+    // itself needs (A+D writes: SIGNAL / FINISH / LABEL and the SIGNAL stall, the transfer registers, the draw state
+    // the debug panel shows; the PRIM / TEX0 / CLAMP descriptors) and steps over vertex data by its size instead of
+    // building vertices nobody draws. PS2X_GS_FULL_PARSE=1 restores the full parse.
+    bool gsFullParse()
+    {
+        static const bool enabled = []
+        {
+            const char *v = std::getenv("PS2X_GS_FULL_PARSE");
+            return v && *v == '1';
+        }();
+        return enabled;
+    }
+
+    // Register descriptors (PACKED and REGLIST alike) whose only effect is the vertex being built:
+    // RGBAQ, ST, UV, XYZF2, XYZ2, FOG, XYZF3, XYZ3, NOP.
+    constexpr uint32_t kVertexOnlyDescriptors = (1u << 0x1) | (1u << 0x2) | (1u << 0x3) | (1u << 0x4) | (1u << 0x5) |
+                                                (1u << 0xA) | (1u << 0xC) | (1u << 0xD) | (1u << 0xF);
+
+    // Bit r set: register r of the tag has to be decoded.
+    inline uint32_t gifTagDecodeMask(const uint8_t *regs, uint32_t nreg)
+    {
+        uint32_t mask = 0u;
+        for (uint32_t i = 0; i < nreg; ++i)
+        {
+            if (((kVertexOnlyDescriptors >> regs[i]) & 1u) == 0u)
+                mask |= 1u << i;
+        }
+        return mask;
+    }
+
     std::atomic<uint32_t> s_debugGifPacketCount{0};
     std::atomic<uint32_t> s_debugGsRegisterCount{0};
     std::atomic<uint32_t> s_debugGsPackedVertexCount{0};
@@ -356,6 +418,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 void GS::reset()
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ps2x::gs::frame::reset();
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
     m_primRegister = {};
@@ -553,6 +616,10 @@ GSDebugHistoryEntry GS::makeDebugEventUnlocked(GSDebugEventKind kind) const
 
 void GS::recordDebugEventUnlocked(GSDebugHistoryEntry entry)
 {
+#if defined(__ANDROID__) && !defined(PS2X_ENABLE_DEBUG_UI)
+    static_cast<void>(entry);
+    return;
+#endif
     if (m_debugHistoryPaused)
     {
         return;
@@ -583,6 +650,13 @@ void GS::recordDebugEventUnlocked(GSDebugHistoryEntry entry)
 
 void GS::recordGifTagDebugEventUnlocked(uint32_t sizeBytes, uint32_t nloop, uint8_t flg, uint32_t nreg)
 {
+#if defined(__ANDROID__) && !defined(PS2X_ENABLE_DEBUG_UI)
+    static_cast<void>(sizeBytes);
+    static_cast<void>(nloop);
+    static_cast<void>(flg);
+    static_cast<void>(nreg);
+    return;
+#endif
     if (m_debugHistoryPaused)
     {
         return;
@@ -598,6 +672,11 @@ void GS::recordGifTagDebugEventUnlocked(uint32_t sizeBytes, uint32_t nloop, uint
 
 void GS::recordRegisterDebugEventUnlocked(uint8_t regAddr, uint64_t value)
 {
+#if defined(__ANDROID__) && !defined(PS2X_ENABLE_DEBUG_UI)
+    static_cast<void>(regAddr);
+    static_cast<void>(value);
+    return;
+#endif
     if (m_debugHistoryPaused)
     {
         return;
@@ -641,6 +720,10 @@ void GS::recordRegisterDebugEventUnlocked(uint8_t regAddr, uint64_t value)
 
 void GS::recordDrawDebugEventUnlocked(int vertexCount)
 {
+#if defined(__ANDROID__) && !defined(PS2X_ENABLE_DEBUG_UI)
+    static_cast<void>(vertexCount);
+    return;
+#endif
     if (m_debugHistoryPaused)
     {
         return;
@@ -678,6 +761,9 @@ void GS::recordDrawDebugEventUnlocked(int vertexCount)
 
 void GS::recordTransferDebugEventUnlocked()
 {
+#if defined(__ANDROID__) && !defined(PS2X_ENABLE_DEBUG_UI)
+    return;
+#endif
     if (m_debugHistoryPaused)
     {
         return;
@@ -690,6 +776,14 @@ void GS::recordTransferDebugEventUnlocked()
 
 void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp, uint32_t width, uint32_t height, bool usedPreferred)
 {
+#if defined(__ANDROID__) && !defined(PS2X_ENABLE_DEBUG_UI)
+    static_cast<void>(displayFbp);
+    static_cast<void>(sourceFbp);
+    static_cast<void>(width);
+    static_cast<void>(height);
+    static_cast<void>(usedPreferred);
+    return;
+#endif
     if (m_debugHistoryPaused)
     {
         return;
@@ -860,15 +954,120 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
-
-    if (gsSignalStallEnabled())
+    if (m_rawGif && ps2x::gs::frame::on())
     {
-        std::lock_guard<std::mutex> stallLock(g_stallMutex);
-        g_stall.owner = this;
-        g_stall.regs = m_privRegs;
-        if (g_stall.active && !t_stallReplaying)
+        thread_local std::vector<uint8_t> chunk;
+        while (ps2x::gs::frame::take(chunk, false))
+            m_backend->RawGif(chunk.data(), static_cast<uint32_t>(chunk.size()));
+    }
+
+    if (gsSignalStallEnabled() && !t_forceDrain)
+    {
+        std::deque<std::vector<uint8_t>> forcePackets;
+        bool doForceDrain = false;
+        uint64_t heldBytes = 0u;
+        int64_t heldMs = 0;
         {
-            g_stall.queue.emplace_back(data, data + sizeBytes);
+            std::lock_guard<std::mutex> stallLock(g_stallMutex);
+            g_stall.owner = this;
+            g_stall.regs = m_privRegs;
+            if (g_stall.active && !t_stallReplaying)
+            {
+                const int64_t now = gsStallNowNs();
+                const int64_t elapsedNs = (g_stall.stallSinceNs > 0 && now > g_stall.stallSinceNs)
+                                              ? (now - g_stall.stallSinceNs)
+                                              : 0;
+                if (g_stall.queuedBytes + sizeBytes > kMaxStallQueueBytes || elapsedNs >= kMaxStallDurationNs)
+                {
+                    heldBytes = g_stall.queuedBytes;
+                    heldMs = elapsedNs / 1000000LL;
+                    g_stall.forcedReleases++;
+                    g_stall.active = false;
+                    g_stallActiveFast.store(false, std::memory_order_release);
+                    g_stall.stallSinceNs = 0;
+                    g_stall.queuedBytes = 0u;
+                    forcePackets.swap(g_stall.queue);
+                    doForceDrain = true;
+                }
+                else
+                {
+                    g_stall.queue.emplace_back(data, data + sizeBytes);
+                    g_stall.queuedBytes += sizeBytes;
+                    if (g_stall.queuedBytes > g_stall.peakBytes)
+                        g_stall.peakBytes = g_stall.queuedBytes;
+                    return;
+                }
+            }
+        }
+        if (doForceDrain)
+        {
+            const uint64_t csr = m_privRegs ? m_privRegs->csr.load() : 0ull;
+            char msg[192];
+            std::snprintf(msg, sizeof(msg),
+                          "[gs-signal] Force-releasing stuck GS stall after %lld ms (%.2f MB queued, %zu pkts, csr=0x%llx)",
+                          static_cast<long long>(heldMs), static_cast<double>(heldBytes) / (1024.0 * 1024.0),
+                          forcePackets.size(), static_cast<unsigned long long>(csr));
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_WARN, "GodHandGS", "%s", msg);
+#endif
+            std::fprintf(stderr, "%s\n", msg);
+            if (godhand::deepprof::active())
+                godhand::deepprof::recordAnomaly(godhand::deepprof::kSevError, godhand::deepprof::kAnomNote,
+                                                 static_cast<uint32_t>(heldMs), heldBytes, msg);
+            // Preserve g_gifCont: with m_rawGif active, forcePackets[0] holds the mid-tag continuation bytes
+            // starting at the stalled SIGNAL; clearing g_gifCont would feed raw mid-tag bytes as a GIFtag.
+            t_forceDrain = true;
+            t_stallReplaying = true;
+            for (auto &pkt : forcePackets)
+                processGIFPacket(pkt.data(), static_cast<uint32_t>(pkt.size()));
+            t_stallReplaying = false;
+            t_forceDrain = false;
+            // Fall through and process the current incoming packet normally.
+        }
+    }
+
+    {
+        NativeDraw draw;
+        if (const uint32_t side = nativeDrawPacketSize(data, sizeBytes, &draw))
+        {
+            draw.vertices = reinterpret_cast<const NativeDrawVertex *>(data + 16u + 8u * kNativeDrawHeadWords);
+            if (draw.program == kNativeDrawScreen)
+                ps2x::gs::frame::screen(draw);
+            else
+                ps2x::gs::frame::record(draw);
+            if (draw.packetOmitted)
+            {
+                const uint64_t tagLo = draw.tag[0];
+                const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+                if (draw.program != kNativeDrawScreen && (g_gifCont.active || !m_rawGif || gsFullParse()))
+                {
+                    thread_local std::vector<uint8_t> rebuilt;
+                    rebuilt.clear();
+                    appendNativeDrawRebuiltPacket(rebuilt, draw);
+                    draw.packetOmitted = false;
+                    m_backend->NativeDrawBegin(draw);
+                    ps2x::gs::frame::recordPacket(true);
+                    processGIFPacket(rebuilt.data(), static_cast<uint32_t>(rebuilt.size()));
+                    ps2x::gs::frame::recordPacket(false);
+                    m_backend->NativeDrawEnd();
+                    return;
+                }
+                m_curQ = 1.0f;
+                recordGifTagDebugEventUnlocked(16u + 48u * draw.count, nloop, static_cast<uint8_t>((tagLo >> 58) & 0x3u),
+                                               static_cast<uint32_t>((tagLo >> 60) & 0xFu));
+                if (((tagLo >> 46) & 1u) != 0u)
+                    writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
+                m_backend->NativeDrawRaw(data, side, draw);
+                m_backend->NativeDrawEnd();
+                m_backend->Flush();
+                return;
+            }
+            m_backend->NativeDrawRaw(data, side, draw);
+            ps2x::gs::frame::recordPacket(draw.program != kNativeDrawScreen);
+            if (sizeBytes > side)
+                processGIFPacket(data + side, sizeBytes - side);
+            ps2x::gs::frame::recordPacket(false);
+            m_backend->NativeDrawEnd();
             return;
         }
     }
@@ -902,6 +1101,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         }
     });
 
+    const bool skim = m_rawGif && !gsFullParse() && !ps2x::gs::frame::on();
     uint32_t offset = 0;
     while (offset + 16 <= sizeBytes)
     {
@@ -926,6 +1126,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             tagHi = loadLE64(data + offset + 8);
             offset += 16;
             m_curQ = 1.0f;
+            ps2x::gs::frame::tag(tagLo);
             nloop = static_cast<uint32_t>(tagLo & 0x7FFF);
         }
 
@@ -948,6 +1149,28 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         for (uint32_t i = 0; i < nreg; ++i)
             regs[i] = static_cast<uint8_t>((tagHi >> (i * 4)) & 0xF);
 
+        // Skim (raw back end): registers to decode; a tag of vertex data only is stepped over as a whole.
+        const uint32_t decodeMask = skim ? gifTagDecodeMask(regs, nreg) : 0xFFFFu;
+        if ((flg == GIF_FMT_PACKED || flg == GIF_FMT_REGLIST) && decodeMask == 0u)
+        {
+            const uint32_t unitBytes = flg == GIF_FMT_PACKED ? 16u : 8u;
+            const uint32_t left = nloop * nreg - startReg; // registers left in the tag
+            const uint32_t avail = (sizeBytes - offset) / unitBytes;
+            if (left <= avail)
+            {
+                offset += left * unitBytes;
+                if (flg == GIF_FMT_REGLIST && regPadOdd)
+                    offset += 8;
+                continue;
+            }
+            // Cut inside the tag: resume where the full parse would.
+            const uint32_t at = startReg + avail;
+            saveGifContinuation(tagLo, tagHi, nloop - at / nreg, at % nreg, flg == GIF_FMT_REGLIST ? regPadOdd : false);
+            m_backend->RawGif(data, sizeBytes); // only the raw back end skims
+            m_backend->Flush();
+            return;
+        }
+
         if (flg == GIF_FMT_PACKED)
         {
             for (uint32_t loop = 0; loop < nloop; ++loop)
@@ -962,9 +1185,14 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                         m_backend->Flush();
                         return;
                     }
+                    if (((decodeMask >> r) & 1u) == 0u)
+                    {
+                        offset += 16;
+                        continue;
+                    }
                     uint64_t lo = loadLE64(data + offset);
                     uint64_t hi = loadLE64(data + offset + 8);
-                    if (regs[r] == 0xEu && (hi & 0xFFu) == GS_REG_SIGNAL && gsSignalStallEnabled() && m_privRegs &&
+                    if (regs[r] == 0xEu && (hi & 0xFFu) == GS_REG_SIGNAL && gsSignalStallEnabled() && !t_forceDrain && m_privRegs &&
                         ps2xGsSignalBlocked(*m_privRegs))
                     {
                         // Stall: keep everything from this SIGNAL on, re-tagged, plus the rest of the packet.
@@ -979,8 +1207,18 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                             bool releaseNow = false;
                             {
                                 std::lock_guard<std::mutex> stallLock(g_stallMutex);
+                                const size_t remBytes = static_cast<size_t>(sizeBytes - offset);
                                 g_stall.queue.emplace_front(data + offset, data + sizeBytes);
+                                g_stall.queuedBytes += remBytes;
+                                if (g_stall.queuedBytes > g_stall.peakBytes)
+                                    g_stall.peakBytes = g_stall.queuedBytes;
+                                if (!g_stall.active)
+                                {
+                                    g_stall.stallSinceNs = gsStallNowNs();
+                                    g_stall.stallCount++;
+                                }
                                 g_stall.active = true;
+                                g_stallActiveFast.store(true, std::memory_order_release);
                                 t_stalledAgain = true;
                                 releaseNow = !ps2xGsSignalBlocked(*m_privRegs) && !t_stallReplaying;
                             }
@@ -1014,8 +1252,18 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                         bool releaseNow = false;
                         {
                             std::lock_guard<std::mutex> stallLock(g_stallMutex);
+                            const size_t restBytes = rest.size();
                             g_stall.queue.push_front(std::move(rest));
+                            g_stall.queuedBytes += restBytes;
+                            if (g_stall.queuedBytes > g_stall.peakBytes)
+                                g_stall.peakBytes = g_stall.queuedBytes;
+                            if (!g_stall.active)
+                            {
+                                g_stall.stallSinceNs = gsStallNowNs();
+                                g_stall.stallCount++;
+                            }
                             g_stall.active = true;
+                            g_stallActiveFast.store(true, std::memory_order_release);
                             t_stalledAgain = true;
                             // The EE may have cleared CSR.SIGNAL while we were building the remainder.
                             releaseNow = !ps2xGsSignalBlocked(*m_privRegs) && !t_stallReplaying;
@@ -1050,7 +1298,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                         m_backend->Flush();
                         return;
                     }
-                    writeRegisterUnlocked(regs[r], loadLE64(data + offset));
+                    if (((decodeMask >> r) & 1u) != 0u)
+                        writeRegisterUnlocked(regs[r], loadLE64(data + offset));
                     offset += 8;
                 }
             }
@@ -1247,6 +1496,8 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
 
 void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 {
+    if (((0x343Eu >> regDesc) & 1u) != 0u)
+        ps2x::gs::frame::packed(regDesc, lo, hi);
     switch (regDesc)
     {
     case 0x00:
@@ -1458,11 +1709,22 @@ void GS::vblank()
     regs.imr = p.imr;
     regs.busdir = p.busdir;
     regs.siglblid = p.siglblid;
+    if (ps2x::gs::frame::on())
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        ps2x::gs::frame::vsync(regs.regset1, regs.csr);
+        thread_local std::vector<uint8_t> chunk;
+        while (ps2x::gs::frame::take(chunk, true))
+            m_backend->RawGif(chunk.data(), static_cast<uint32_t>(chunk.size()));
+        m_backend->VSync(regs);
+        return;
+    }
     m_backend->VSync(regs);
 }
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    ps2x::gs::frame::reg(regAddr, value);
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1803,6 +2065,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             command.trxreg = m_trxreg;
             command.direction = m_trxdir;
             m_backend->BeginTransfer(command);
+            if (m_trxdir == 1u && ps2x::gs::frame::on() && ps2xGsReadbackServing())
+                ps2x::gs::frame::readStarts(true);
         }
         recordTransferDebugEventUnlocked();
         break;
@@ -2060,6 +2324,7 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
             std::fprintf(trace, "%02x", data[i]);
         std::fputc(0x0A, trace);
     }
+    ps2x::gs::frame::image(data, sizeBytes);
     if (m_backend && !m_rawGif)
         m_backend->UploadImage(data, sizeBytes);
 }
@@ -2080,7 +2345,18 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-    return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
+    ps2x::gs::frame::readStarts(false);
+    if (!m_backend)
+        return 0u;
+    if (m_rawGif && ps2x::gs::frame::readHooked())
+    {
+        thread_local std::vector<uint8_t> chunk;
+        while (ps2x::gs::frame::take(chunk, true))
+            m_backend->RawGif(chunk.data(), static_cast<uint32_t>(chunk.size()));
+    }
+    const uint32_t got = m_backend->ConsumeLocalToHostBytes(dst, maxBytes);
+    ps2x::gs::frame::readServed(dst, got);
+    return got;
 }
 
 void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
@@ -2196,24 +2472,55 @@ bool ps2xGsStallActive()
     return g_stall.active || !g_stall.queue.empty();
 }
 
+bool ps2xGsStallActiveFast() noexcept
+{
+    return g_stallActiveFast.load(std::memory_order_acquire);
+}
+
+extern "C" void ps2xGsGetStallStats(bool *active, uint64_t *stalls, uint64_t *forcedReleases,
+                                    uint64_t *queueBytes, uint64_t *peakBytes, uint32_t *queuePackets)
+{
+    std::lock_guard<std::mutex> stallLock(g_stallMutex);
+    if (active) *active = g_stall.active;
+    if (stalls) *stalls = g_stall.stallCount;
+    if (forcedReleases) *forcedReleases = g_stall.forcedReleases;
+    if (queueBytes) *queueBytes = g_stall.queuedBytes;
+    if (peakBytes) *peakBytes = g_stall.peakBytes;
+    if (queuePackets) *queuePackets = static_cast<uint32_t>(g_stall.queue.size());
+}
+
 void ps2xGsResetStall()
 {
     std::lock_guard<std::mutex> stallLock(g_stallMutex);
     g_stall.active = false;
+    g_stallActiveFast.store(false, std::memory_order_release);
     g_stall.queue.clear();
+    g_stall.queuedBytes = 0u;
+    g_stall.stallSinceNs = 0;
     // A tag cut by the stall (raw GIF back end) or by a transfer boundary belongs to the session before the load: the
     // next packet starts with a GIFtag (PCSX2's GS clears its paths in load_vram too).
     g_gifCont.active = false;
 }
 
 // True when GIF data is deferred at a SIGNAL that the EE has already acknowledged (CSR.SIGNAL clear) and nobody is
-// replaying it: a release that got lost between threads. The MTVU GIF stage polls it as a safety net.
+// replaying it: a release that got lost between threads. The MTVU GIF stage polls it on every loop iteration.
 bool ps2xGsStallNeedsRelease()
 {
-    if (!gsSignalStallEnabled())
+    if (!gsSignalStallEnabled() || !g_stallActiveFast.load(std::memory_order_acquire))
         return false;
     std::lock_guard<std::mutex> stallLock(g_stallMutex);
     return g_stall.active && !g_stall.queue.empty() && g_stall.regs && !ps2xGsSignalBlocked(*g_stall.regs);
+}
+
+// True when the stall has been active longer than the safety timeout, even if chunks keep arriving or CSR stays set.
+bool ps2xGsStallTimedOut() noexcept
+{
+    if (!g_stallActiveFast.load(std::memory_order_acquire))
+        return false;
+    std::lock_guard<std::mutex> stallLock(g_stallMutex);
+    if (!g_stall.active || g_stall.stallSinceNs <= 0)
+        return false;
+    return (gsStallNowNs() - g_stall.stallSinceNs) >= kMaxStallDurationNs;
 }
 
 // Called (from ps2_memory.cpp) after the EE clears CSR.SIGNAL: replays deferred GIF data until a SIGNAL stalls again.
@@ -2235,6 +2542,46 @@ void ps2xGsReleaseStall()
     }
     auto drain = []()
     {
+        bool force = false;
+        uint64_t forcedBytes = 0u;
+        int64_t forcedMs = 0;
+        size_t forcedPkts = 0u;
+        uint64_t forcedCsr = 0ull;
+        {
+            std::lock_guard<std::mutex> stallLock(g_stallMutex);
+            if (g_stall.active && !g_stall.queue.empty())
+            {
+                const int64_t now = gsStallNowNs();
+                const int64_t elapsedNs = (g_stall.stallSinceNs > 0 && now > g_stall.stallSinceNs)
+                                              ? (now - g_stall.stallSinceNs)
+                                              : 0;
+                if (g_stall.queuedBytes > kMaxStallQueueBytes || elapsedNs >= kMaxStallDurationNs)
+                {
+                    force = true;
+                    forcedBytes = g_stall.queuedBytes;
+                    forcedMs = elapsedNs / 1000000LL;
+                    forcedPkts = g_stall.queue.size();
+                    forcedCsr = g_stall.regs ? g_stall.regs->csr.load() : 0ull;
+                    g_stall.forcedReleases++;
+                }
+            }
+        }
+        if (force)
+        {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg),
+                          "[gs-signal] Force-releasing timed-out GS stall after %lld ms (%.2f MB queued, %zu pkts, csr=0x%llx)",
+                          static_cast<long long>(forcedMs), static_cast<double>(forcedBytes) / (1024.0 * 1024.0),
+                          forcedPkts, static_cast<unsigned long long>(forcedCsr));
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_WARN, "GodHandGS", "%s", msg);
+#endif
+            std::fprintf(stderr, "%s\n", msg);
+            if (godhand::deepprof::active())
+                godhand::deepprof::recordAnomaly(godhand::deepprof::kSevError, godhand::deepprof::kAnomNote,
+                                                 static_cast<uint32_t>(forcedMs), forcedBytes, msg);
+            // Preserve g_gifCont so a mid-tag continuation packet at the front of the queue stays aligned.
+        }
         for (;;)
         {
             std::vector<uint8_t> packet;
@@ -2244,6 +2591,9 @@ void ps2xGsReleaseStall()
                 if (g_stall.queue.empty())
                 {
                     g_stall.active = false;
+                    g_stallActiveFast.store(false, std::memory_order_release);
+                    g_stall.queuedBytes = 0u;
+                    g_stall.stallSinceNs = 0;
                     return;
                 }
                 gs = g_stall.owner;
@@ -2251,14 +2601,17 @@ void ps2xGsReleaseStall()
                     return;
                 packet = std::move(g_stall.queue.front());
                 g_stall.queue.pop_front();
+                g_stall.queuedBytes = (g_stall.queuedBytes >= packet.size()) ? (g_stall.queuedBytes - packet.size()) : 0u;
                 if (gsSignalTraceAll())
                     std::fprintf(stderr, "[gs-sig2] replay %zu bytes (%zu left)\n", packet.size(), g_stall.queue.size());
             }
+            t_forceDrain = force;
             t_stallReplaying = true;
             t_stalledAgain = false;
             gs->processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
             t_stallReplaying = false;
-            if (t_stalledAgain)
+            t_forceDrain = false;
+            if (!force && t_stalledAgain)
                 return; // a SIGNAL met a pending CSR.SIGNAL again; its remainder is at the front of the queue
         }
     };

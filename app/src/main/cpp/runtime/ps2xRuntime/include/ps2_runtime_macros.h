@@ -418,6 +418,173 @@ inline float ps2VuRsqrt(uint16_t &status, float numerator, float value)
 #define PS2_VMULQ(a, q) ps2VuClampVector(_mm_mul_ps((__m128)(a), _mm_set1_ps(q)))
 #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
 
+// Baseline ARMv8-A NEON VU0 primitives (eliminates SIMDe per-lane shuffle/mask emulation)
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+
+template <typename Vec>
+static PS2_FORCEINLINE Vec ps2FromM128(__m128 v) noexcept
+{
+    Vec out;
+    std::memcpy(&out, &v, sizeof(out));
+    return out;
+}
+
+template <typename Vec>
+static PS2_FORCEINLINE __m128 ps2ToM128(Vec v) noexcept
+{
+    __m128 out;
+    std::memcpy(&out, &v, sizeof(out));
+    return out;
+}
+
+template <int Lane>
+static PS2_FORCEINLINE __m128 ps2VuBcast(__m128 v) noexcept
+{
+    static_assert(Lane >= 0 && Lane < 4, "VU broadcast lane out of range");
+    return ps2ToM128(vdupq_laneq_f32(ps2FromM128<float32x4_t>(v), Lane));
+}
+
+template <uint8_t Mask>
+static PS2_FORCEINLINE __m128 ps2VuBlendMask(__m128 orig, __m128 res) noexcept
+{
+    constexpr uint8_t m = Mask & 0xFu;
+    if constexpr (m == 0xFu)
+        return res;
+    else if constexpr (m == 0x0u)
+        return orig;
+    const float32x4_t o = ps2FromM128<float32x4_t>(orig);
+    const float32x4_t r = ps2FromM128<float32x4_t>(res);
+    if constexpr (m == 0x8u)
+        return ps2ToM128(vsetq_lane_f32(vgetq_lane_f32(r, 0), o, 0));
+    else if constexpr (m == 0x4u)
+        return ps2ToM128(vsetq_lane_f32(vgetq_lane_f32(r, 1), o, 1));
+    else if constexpr (m == 0x2u)
+        return ps2ToM128(vsetq_lane_f32(vgetq_lane_f32(r, 2), o, 2));
+    else if constexpr (m == 0x1u)
+        return ps2ToM128(vsetq_lane_f32(vgetq_lane_f32(r, 3), o, 3));
+    else
+    {
+        const uint32x4_t sel = {
+            (m & 0x8u) ? 0xFFFFFFFFu : 0u,
+            (m & 0x4u) ? 0xFFFFFFFFu : 0u,
+            (m & 0x2u) ? 0xFFFFFFFFu : 0u,
+            (m & 0x1u) ? 0xFFFFFFFFu : 0u,
+        };
+        return ps2ToM128(vbslq_f32(sel, r, o));
+    }
+}
+
+template <int Lane>
+static PS2_FORCEINLINE float ps2VuLaneF32(__m128 v) noexcept
+{
+    static_assert(Lane >= 0 && Lane < 4, "VU lane out of range");
+    return vgetq_lane_f32(ps2FromM128<float32x4_t>(v), Lane);
+}
+
+template <int Lane>
+static PS2_FORCEINLINE uint32_t ps2VuLaneU32(__m128 v) noexcept
+{
+    static_assert(Lane >= 0 && Lane < 4, "VU lane out of range");
+    return vgetq_lane_u32(ps2FromM128<uint32x4_t>(v), Lane);
+}
+
+static PS2_FORCEINLINE __m128 ps2VuBroadcastF32(float x) noexcept
+{
+    return ps2ToM128(vdupq_n_f32(x));
+}
+
+static PS2_FORCEINLINE __m128 ps2VuSwizzleYzx(__m128 v) noexcept
+{
+    const float32x4_t f = ps2FromM128<float32x4_t>(v);
+#if defined(__clang__)
+    return ps2ToM128(__builtin_shufflevector(f, f, 1, 2, 0, 3));
+#else
+    return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1));
+#endif
+}
+
+static PS2_FORCEINLINE __m128 ps2VuSwizzleZxy(__m128 v) noexcept
+{
+    const float32x4_t f = ps2FromM128<float32x4_t>(v);
+#if defined(__clang__)
+    return ps2ToM128(__builtin_shufflevector(f, f, 2, 0, 1, 3));
+#else
+    return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2));
+#endif
+}
+
+static PS2_FORCEINLINE __m128 ps2VuRotateRight32(__m128 v) noexcept
+{
+    const float32x4_t f = ps2FromM128<float32x4_t>(v);
+    return ps2ToM128(vextq_f32(f, f, 1));
+}
+
+#else
+
+template <int Lane>
+static PS2_FORCEINLINE __m128 ps2VuBcast(__m128 v) noexcept
+{
+    static_assert(Lane >= 0 && Lane < 4, "VU broadcast lane out of range");
+    return _mm_shuffle_ps(v, v, _MM_SHUFFLE(Lane, Lane, Lane, Lane));
+}
+
+template <uint8_t Mask>
+static PS2_FORCEINLINE __m128 ps2VuBlendMask(__m128 orig, __m128 res) noexcept
+{
+    constexpr uint8_t m = Mask & 0xFu;
+    if constexpr (m == 0xFu)
+        return res;
+    else if constexpr (m == 0x0u)
+        return orig;
+    const __m128i maskVec = _mm_set_epi32(
+        (m & 0x1u) ? -1 : 0,
+        (m & 0x2u) ? -1 : 0,
+        (m & 0x4u) ? -1 : 0,
+        (m & 0x8u) ? -1 : 0);
+    return _mm_blendv_ps(orig, res, _mm_castsi128_ps(maskVec));
+}
+
+template <int Lane>
+static PS2_FORCEINLINE float ps2VuLaneF32(__m128 v) noexcept
+{
+    static_assert(Lane >= 0 && Lane < 4, "VU lane out of range");
+    float lanes[4];
+    std::memcpy(lanes, &v, sizeof(lanes));
+    return lanes[Lane];
+}
+
+template <int Lane>
+static PS2_FORCEINLINE uint32_t ps2VuLaneU32(__m128 v) noexcept
+{
+    static_assert(Lane >= 0 && Lane < 4, "VU lane out of range");
+    uint32_t lanes[4];
+    std::memcpy(lanes, &v, sizeof(lanes));
+    return lanes[Lane];
+}
+
+static PS2_FORCEINLINE __m128 ps2VuBroadcastF32(float x) noexcept
+{
+    return _mm_set1_ps(x);
+}
+
+static PS2_FORCEINLINE __m128 ps2VuSwizzleYzx(__m128 v) noexcept
+{
+    return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1));
+}
+
+static PS2_FORCEINLINE __m128 ps2VuSwizzleZxy(__m128 v) noexcept
+{
+    return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2));
+}
+
+static PS2_FORCEINLINE __m128 ps2VuRotateRight32(__m128 v) noexcept
+{
+    return _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 3, 2, 1));
+}
+
+#endif
+
 // Memory access helpers - Hybrid Fast/Slow Path
 // Fast path: Direct RDRAM access (masked).
 // Slow path: Full runtime->Load/Store
@@ -442,12 +609,137 @@ static PS2_FORCEINLINE uint8_t* ps2ResolveGuestPointer(
 template <typename Byte>
 static PS2_FORCEINLINE Byte *ps2TryResolveFastPtr(Byte *__restrict rdram, uint32_t addr) noexcept
 {
+    if (__builtin_expect(addr < 0x02000000u, 1))
+        return rdram + addr;
     if (__builtin_expect((addr & 0x1FFFFFFFu) < 0x02000000u, 1))
         return rdram + (addr & PS2_RAM_MASK);
     if (__builtin_expect(((addr & 0x7FFFFFFFu) - 0x70000000u) < 0x4000u && g_ps2ScratchpadHostPtr != nullptr, 0))
         return static_cast<Byte *>(g_ps2ScratchpadHostPtr) + (addr & 0x3FFFu);
     return nullptr;
 }
+
+// Cold-miss PC/flush memory accessors: hot RAM/Scratchpad path performs zero ctx->pc writes or local spills.
+#define READ8_PC_EX(addr, onColdMiss) ([&]() -> uint8_t {                      \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                  \
+    if (__builtin_expect(_ptr != nullptr, 1))                                  \
+        return *_ptr;                                                          \
+    onColdMiss;                                                                \
+    return runtime->Load8(rdram, ctx, _addr);                                  \
+}())
+#define READ16_PC_EX(addr, onColdMiss) ([&]() -> uint16_t {                    \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                  \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        uint16_t _val;                                                         \
+        std::memcpy(&_val, _ptr, sizeof(_val));                                \
+        return _val;                                                           \
+    }                                                                          \
+    onColdMiss;                                                                \
+    return runtime->Load16(rdram, ctx, _addr);                                 \
+}())
+#define READ32_PC_EX(addr, onColdMiss) ([&]() -> uint32_t {                    \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                  \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        uint32_t _val;                                                         \
+        std::memcpy(&_val, _ptr, sizeof(_val));                                \
+        return _val;                                                           \
+    }                                                                          \
+    onColdMiss;                                                                \
+    return runtime->Load32(rdram, ctx, _addr);                                 \
+}())
+#define READ64_PC_EX(addr, onColdMiss) ([&]() -> uint64_t {                    \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                  \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        uint64_t _val;                                                         \
+        std::memcpy(&_val, _ptr, sizeof(_val));                                \
+        return _val;                                                           \
+    }                                                                          \
+    onColdMiss;                                                                \
+    return runtime->Load64(rdram, ctx, _addr);                                 \
+}())
+#define READ128_PC_EX(addr, onColdMiss) ([&]() -> __m128i {                    \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint32_t _aligned = _addr & ~0xFu;                                   \
+    const uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _aligned);               \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        __m128i _val;                                                          \
+        std::memcpy(&_val, _ptr, sizeof(_val));                                \
+        return _val;                                                           \
+    }                                                                          \
+    onColdMiss;                                                                \
+    return runtime->Load128(rdram, ctx, _addr);                                \
+}())
+
+#define WRITE8_PC_EX(addr, val, onColdMiss) do {                               \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint8_t _value = static_cast<uint8_t>(val);                          \
+    uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                        \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        *_ptr = _value;                                                        \
+    } else {                                                                   \
+        onColdMiss;                                                            \
+        runtime->Store8(rdram, ctx, _addr, _value);                            \
+    }                                                                          \
+} while (0)
+#define WRITE16_PC_EX(addr, val, onColdMiss) do {                              \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint16_t _value = static_cast<uint16_t>(val);                        \
+    uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                        \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        std::memcpy(_ptr, &_value, sizeof(_value));                            \
+    } else {                                                                   \
+        onColdMiss;                                                            \
+        runtime->Store16(rdram, ctx, _addr, _value);                           \
+    }                                                                          \
+} while (0)
+#define WRITE32_PC_EX(addr, val, onColdMiss) do {                              \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint32_t _value = static_cast<uint32_t>(val);                        \
+    uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                        \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        std::memcpy(_ptr, &_value, sizeof(_value));                            \
+    } else {                                                                   \
+        onColdMiss;                                                            \
+        runtime->Store32(rdram, ctx, _addr, _value);                           \
+    }                                                                          \
+} while (0)
+#define WRITE64_PC_EX(addr, val, onColdMiss) do {                              \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint64_t _value = static_cast<uint64_t>(val);                        \
+    uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _addr);                        \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        std::memcpy(_ptr, &_value, sizeof(_value));                            \
+    } else {                                                                   \
+        onColdMiss;                                                            \
+        runtime->Store64(rdram, ctx, _addr, _value);                           \
+    }                                                                          \
+} while (0)
+#define WRITE128_PC_EX(addr, val, onColdMiss) do {                             \
+    const uint32_t _addr = static_cast<uint32_t>(addr);                        \
+    const uint32_t _aligned = _addr & ~0xFu;                                   \
+    const __m128i _value = (__m128i)(val);                                     \
+    uint8_t* _ptr = ps2TryResolveFastPtr(rdram, _aligned);                     \
+    if (__builtin_expect(_ptr != nullptr, 1)) {                                \
+        std::memcpy(_ptr, &_value, sizeof(_value));                            \
+    } else {                                                                   \
+        onColdMiss;                                                            \
+        runtime->Store128(rdram, ctx, _addr, _value);                          \
+    }                                                                          \
+} while (0)
+
+#define READ8_PC(addr, pcVal) READ8_PC_EX((addr), ctx->pc = (pcVal))
+#define READ16_PC(addr, pcVal) READ16_PC_EX((addr), ctx->pc = (pcVal))
+#define READ32_PC(addr, pcVal) READ32_PC_EX((addr), ctx->pc = (pcVal))
+#define READ64_PC(addr, pcVal) READ64_PC_EX((addr), ctx->pc = (pcVal))
+#define READ128_PC(addr, pcVal) READ128_PC_EX((addr), ctx->pc = (pcVal))
+#define WRITE8_PC(addr, val, pcVal) WRITE8_PC_EX((addr), (val), ctx->pc = (pcVal))
+#define WRITE16_PC(addr, val, pcVal) WRITE16_PC_EX((addr), (val), ctx->pc = (pcVal))
+#define WRITE32_PC(addr, val, pcVal) WRITE32_PC_EX((addr), (val), ctx->pc = (pcVal))
+#define WRITE64_PC(addr, val, pcVal) WRITE64_PC_EX((addr), (val), ctx->pc = (pcVal))
+#define WRITE128_PC(addr, val, pcVal) WRITE128_PC_EX((addr), (val), ctx->pc = (pcVal))
 
 // Fast inline check: true if addr is in 32MB RDRAM (including KSEG0/KSEG1/Uncached mirrors 0x00/0x20/0x30/0x80/0xA0)
 static PS2_FORCEINLINE bool Ps2IsFastRamAddress(uint32_t addr) noexcept
@@ -748,10 +1040,32 @@ static PS2_FORCEINLINE bool Ps2NeedsSlowIoPath(uint32_t addr) noexcept
 #define PS2_PCGTH(a, b) _mm_cmpgt_epi16((__m128i)(a), (__m128i)(b))
 #define PS2_PCGTB(a, b) _mm_cmpgt_epi8((__m128i)(a), (__m128i)(b))
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+
+template <typename Vec>
+static PS2_FORCEINLINE Vec ps2FromM128i(__m128i v) noexcept
+{
+    Vec out;
+    std::memcpy(&out, &v, sizeof(out));
+    return out;
+}
+
+template <typename Vec>
+static PS2_FORCEINLINE __m128i ps2ToM128i(Vec v) noexcept
+{
+    __m128i out;
+    std::memcpy(&out, &v, sizeof(out));
+    return out;
+}
+#endif
+
 // Packed Add with Signed Saturation Word (PADDSW)
 inline __m128i ps2_paddsw(__m128i a, __m128i b)
 {
-
+#if defined(__aarch64__)
+    return ps2ToM128i(vqaddq_s32(ps2FromM128i<int32x4_t>(a), ps2FromM128i<int32x4_t>(b)));
+#else
     __m128i sum = _mm_add_epi32(a, b);
     // Check for over/underflow. Clamp to either INT32_MIN/INT32_MAX.
     __m128i overflow = _mm_and_si128(_mm_xor_si128(a, sum),
@@ -772,12 +1086,16 @@ inline __m128i ps2_paddsw(__m128i a, __m128i b)
     return _mm_or_si128(_mm_and_si128(overflow, sat),
                         _mm_andnot_si128(overflow, sum));
     #endif
+#endif
 }
 #define PS2_PADDSW(a, b) ps2_paddsw((__m128i)(a), (__m128i)(b))
 
 // Packed Subtract with Signed Saturation Word (PSUBSW)
 inline __m128i ps2_psubsw(__m128i a, __m128i b)
 {
+#if defined(__aarch64__)
+    return ps2ToM128i(vqsubq_s32(ps2FromM128i<int32x4_t>(a), ps2FromM128i<int32x4_t>(b)));
+#else
     __m128i diff = _mm_sub_epi32(a, b);
     // Check for over/underflow. Clamp to either INT32_MIN/INT32_MAX.
     __m128i overflow = _mm_and_si128(_mm_xor_si128(a, b),
@@ -798,7 +1116,7 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
     return _mm_or_si128(_mm_and_si128(overflow, sat),
                         _mm_andnot_si128(overflow, diff));
     #endif
-
+#endif
 }
 #define PS2_PSUBSW(a, b) ps2_psubsw((__m128i)(a), (__m128i)(b))
 
@@ -815,52 +1133,85 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
 // Packed Pack (PPAC) - Packs larger elements into smaller ones
 inline __m128i ps2_paddu32(__m128i a, __m128i b)
 {
+#if defined(__aarch64__)
+    return ps2ToM128i(vqaddq_u32(ps2FromM128i<uint32x4_t>(a), ps2FromM128i<uint32x4_t>(b)));
+#else
     __m128i sum = _mm_add_epi32(a, b);
     __m128i overflow = _mm_cmpgt_epi32(_mm_xor_si128(a, _mm_set1_epi32(INT32_MIN)),
                                        _mm_xor_si128(sum, _mm_set1_epi32(INT32_MIN)));
     return _mm_or_si128(sum, overflow); // overflow lanes become all-1s
+#endif
 }
 inline __m128i ps2_psubu32(__m128i a, __m128i b)
 {
+#if defined(__aarch64__)
+    return ps2ToM128i(vqsubq_u32(ps2FromM128i<uint32x4_t>(a), ps2FromM128i<uint32x4_t>(b)));
+#else
     __m128i diff = _mm_sub_epi32(a, b);
     // Underflow if a < b (unsigned). Clamp to 0.
     __m128i underflow = _mm_cmpgt_epi32(_mm_xor_si128(b, _mm_set1_epi32(INT32_MIN)),
                                         _mm_xor_si128(a, _mm_set1_epi32(INT32_MIN)));
     return _mm_andnot_si128(underflow, diff); // underflow lanes become 0
+#endif
 }
 
 inline __m128i ps2_ppacw(__m128i rs, __m128i rt)
 {
+#if defined(__aarch64__)
+    return ps2ToM128i(vuzp1q_s32(ps2FromM128i<int32x4_t>(rt), ps2FromM128i<int32x4_t>(rs)));
+#else
     // rs = [rs3 rs2 rs1 rs0], rt = [rt3 rt2 rt1 rt0]
     return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(rt), _mm_castsi128_ps(rs), _MM_SHUFFLE(2, 0, 2, 0)));
+#endif
 }
 #define PS2_PPACW(a, b) ps2_ppacw((__m128i)(a), (__m128i)(b))
 
 inline __m128i ps2_ppach(__m128i rs, __m128i rt)
 {
+#if defined(__aarch64__)
+    return ps2ToM128i(vuzp1q_s16(ps2FromM128i<int16x8_t>(rt), ps2FromM128i<int16x8_t>(rs)));
+#else
     const __m128i mask = _mm_setr_epi8(
         0, 1, 4, 5, 8, 9, 12, 13,  // from rt: halfwords 0,2,4,6
         0, 1, 4, 5, 8, 9, 12, 13); // from rs: halfwords 0,2,4,6
     __m128i lo = _mm_shuffle_epi8(rt, mask);
     __m128i hi = _mm_shuffle_epi8(rs, mask);
     return _mm_unpacklo_epi64(lo, hi);
+#endif
 }
 #define PS2_PPACH(a, b) ps2_ppach((__m128i)(a), (__m128i)(b))
 
 inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 {
+#if defined(__aarch64__)
+    return ps2ToM128i(vuzp1q_s8(ps2FromM128i<int8x16_t>(rt), ps2FromM128i<int8x16_t>(rs)));
+#else
     const __m128i mask = _mm_setr_epi8(
         0, 2, 4, 6, 8, 10, 12, 14,  // from rt: bytes 0,2,4,6,8,10,12,14
         0, 2, 4, 6, 8, 10, 12, 14); // from rs
     __m128i lo = _mm_shuffle_epi8(rt, mask);
     __m128i hi = _mm_shuffle_epi8(rs, mask);
     return _mm_unpacklo_epi64(lo, hi);
+#endif
 }
 #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
 
 // Packed Interleave (PINT)
+#if defined(__aarch64__)
+inline __m128i ps2_pinth(__m128i a, __m128i b)
+{
+    return ps2ToM128i(vzip1q_u16(ps2FromM128i<uint16x8_t>(b), ps2FromM128i<uint16x8_t>(a)));
+}
+inline __m128i ps2_pinteh(__m128i a, __m128i b)
+{
+    return ps2ToM128i(vzip2q_u16(ps2FromM128i<uint16x8_t>(b), ps2FromM128i<uint16x8_t>(a)));
+}
+#define PS2_PINTH(a, b) ps2_pinth((__m128i)(a), (__m128i)(b))
+#define PS2_PINTEH(a, b) ps2_pinteh((__m128i)(a), (__m128i)(b))
+#else
 #define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
 #define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
+#endif
 
 // Packed Multiply-Add (PMADD)
 #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
@@ -872,6 +1223,10 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 
 inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
 {
+#if defined(__aarch64__)
+    const int32x4_t sh = vandq_s32(ps2FromM128i<int32x4_t>(count), vdupq_n_s32(0x1F));
+    return ps2ToM128i(vshlq_s32(ps2FromM128i<int32x4_t>(a), sh));
+#else
     alignas(16) int32_t a_arr[4];
     alignas(16) int32_t count_arr[4];
     alignas(16) int32_t result[4];
@@ -887,10 +1242,15 @@ inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
     __m128i out;
     std::memcpy(&out, result, sizeof(out));
     return out;
+#endif
 }
 
 inline __m128i _mm_custom_srlv_epi32(__m128i a, __m128i count)
 {
+#if defined(__aarch64__)
+    const int32x4_t negSh = vnegq_s32(vandq_s32(ps2FromM128i<int32x4_t>(count), vdupq_n_s32(0x1F)));
+    return ps2ToM128i(vshlq_u32(ps2FromM128i<uint32x4_t>(a), negSh));
+#else
     int32_t a_arr[4], count_arr[4], result[4];
     _mm_storeu_si128((__m128i *)a_arr, a);
     _mm_storeu_si128((__m128i *)count_arr, count);
@@ -899,10 +1259,15 @@ inline __m128i _mm_custom_srlv_epi32(__m128i a, __m128i count)
         result[i] = (uint32_t)a_arr[i] >> (count_arr[i] & 0x1F);
     }
     return _mm_loadu_si128((__m128i *)result);
+#endif
 }
 
 inline __m128i _mm_custom_srav_epi32(__m128i a, __m128i count)
 {
+#if defined(__aarch64__)
+    const int32x4_t negSh = vnegq_s32(vandq_s32(ps2FromM128i<int32x4_t>(count), vdupq_n_s32(0x1F)));
+    return ps2ToM128i(vshlq_s32(ps2FromM128i<int32x4_t>(a), negSh));
+#else
     int32_t a_arr[4], count_arr[4], result[4];
     _mm_storeu_si128((__m128i *)a_arr, a);
     _mm_storeu_si128((__m128i *)count_arr, count);
@@ -911,6 +1276,7 @@ inline __m128i _mm_custom_srav_epi32(__m128i a, __m128i count)
         result[i] = a_arr[i] >> (count_arr[i] & 0x1F);
     }
     return _mm_loadu_si128((__m128i *)result);
+#endif
 }
 
 // PMFHL function implementations

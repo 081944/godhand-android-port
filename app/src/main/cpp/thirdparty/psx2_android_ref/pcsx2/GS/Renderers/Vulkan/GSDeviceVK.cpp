@@ -6,6 +6,10 @@
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
+#include "NativeRender.h"
+#include "NativeScreen.h"
+#include "NativeTextures.h"
+#include "GSDeepProfiler.h"
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
@@ -1283,6 +1287,8 @@ VkDescriptorSet GSDeviceVK::AllocateDescriptorSetFromFramePool(VkDescriptorSetLa
 	// so flushing here would leave them writing to a submitted command buffer with no
 	// active render pass. Signal exhaustion with a null set and let the caller flush,
 	// restart, and re-enter (mirroring the uniform-buffer overflow paths).
+	if (pcsx2gs::prof::active())
+		pcsx2gs::prof::recordDescPoolExhaust();
 	return VK_NULL_HANDLE;
 }
 
@@ -1431,7 +1437,10 @@ void GSDeviceVK::ReadGPUTiming(u32 index)
 			{
 				const double ns_diff =
 					(timestamps[1] - timestamps[0]) * static_cast<double>(m_device_properties.limits.timestampPeriod);
-				m_accumulated_gpu_time += ns_diff / 1000000.0;
+				const double ms_diff = ns_diff / 1000000.0;
+				m_accumulated_gpu_time += ms_diff;
+				if (pcsx2gs::prof::active())
+					pcsx2gs::prof::recordGpuFrameMs(ms_diff);
 			}
 			if (resources.spin_id >= 0)
 			{
@@ -1617,7 +1626,12 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		submit_info.pSignalSemaphores = &m_spin_resources[m_current_frame].semaphore;
 	}
 
+	const bool dpActiveSubmit = pcsx2gs::prof::active();
+	const auto dpSubmitT0 = dpActiveSubmit ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	if (dpActiveSubmit)
+		pcsx2gs::prof::recordPhaseNs(pcsx2gs::prof::kPhaseQueueSubmit,
+			static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - dpSubmitT0).count()));
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
@@ -1637,16 +1651,22 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		present_swap_chain->ResetImageAcquireResult();
 
 		const bool stats = VKSwapChain::IsPresentStatsEnabled();
-		const Common::Timer::Value t_present_start = stats ? Common::Timer::GetCurrentValue() : 0;
+		const Common::Timer::Value t_present_start = (stats || dpActiveSubmit) ? Common::Timer::GetCurrentValue() : 0;
 		res = vkQueuePresentKHR(m_present_queue, &present_info);
-		if (stats)
+		if (stats || dpActiveSubmit)
 		{
 			const double present_elapsed_ms =
 				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_present_start);
-			VKSwapChain::NotePresent(present_elapsed_ms, res);
+			if (stats)
+				VKSwapChain::NotePresent(present_elapsed_ms, res);
+			if (dpActiveSubmit)
+				pcsx2gs::prof::recordPhaseNs(pcsx2gs::prof::kPhasePresent,
+					static_cast<uint64_t>(present_elapsed_ms * 1000000.0));
 		}
 		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 		{
+			if (dpActiveSubmit)
+				pcsx2gs::prof::recordSwapchainIssue("vkQueuePresentKHR", static_cast<int32_t>(res));
 			// VK_ERROR_OUT_OF_DATE_KHR is not fatal, just means we need to recreate our swap chain.
 			if (res == VK_ERROR_OUT_OF_DATE_KHR)
 				// Defer until next frame, otherwise resizing would invalidate swapchain before next present.
@@ -1655,6 +1675,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 				LOG_VULKAN_ERROR(res, "vkQueuePresentKHR failed: ");
 
 			return;
+		}
+		else if (dpActiveSubmit && res == VK_SUBOPTIMAL_KHR)
+		{
+			pcsx2gs::prof::recordSwapchainIssue("SUBOPTIMAL", static_cast<int32_t>(res));
 		}
 
 #if !defined(__ANDROID__)
@@ -2525,116 +2549,22 @@ bool GSDeviceVK::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 		return false;
 
 	InitializeState();
+	pcsx2gs::prof::setRendererInfo(
+		"Vulkan",
+		m_device_properties.deviceName,
+		"",
+		m_device_properties.vendorID,
+		m_device_properties.deviceID,
+		m_features.framebuffer_fetch,
+		m_gpu_timing_supported,
+		m_pipeline_statistics_query_pool != VK_NULL_HANDLE,
+		false,
+		true);
+	pcsx2gs::screen::Prepare(this);
+	pcsx2gs::native::Prepare(this);
 
-#if defined(__ANDROID__)
-	__android_log_print(ANDROID_LOG_INFO, "GodHandGS", "[ShaderPrewarm] Prewarming God Hand TFX pipelines & shaders...");
-	uint32_t compiled = 0;
-
-	// Common God Hand topologies:
-	// 0 = Triangle (geometry & characters), 1 = Sprite (HUD, 2D overlays, explosions, particles)
-	for (u8 topo = 0; topo <= 1; ++topo)
-	{
-		// Common TFX modes: 0 = Modulate, 1 = Decal, 2 = Highlight, 3 = Highlight2
-		for (u8 tfx = 0; tfx <= 3; ++tfx)
-		{
-			for (u8 fog = 0; fog <= 1; ++fog)
-			{
-				for (u8 tcc = 0; tcc <= 1; ++tcc)
-				{
-					PipelineSelector p;
-					p.topology = topo;
-					p.rt = true;
-					p.ds = true;
-					p.vs.expand = GSHWDrawConfig::VSExpand::None;
-					p.vs.point_size = false;
-
-					p.ps.tfx = tfx;
-					p.ps.tcc = tcc;
-					p.ps.fog = fog;
-					p.ps.blend_hw = 1;
-					p.ps.fst = (topo == 1) ? 1 : 0;
-					p.ps.date = 0;
-					p.ps.colclip_hw = 0;
-					p.cms.wrgba = 0x0F;
-
-					p.dss.zwe = true;
-					p.dss.ztst = 2; // GEQUAL
-
-					// Prewarm opaque draw
-					p.bs.enable = 0;
-					if (GetTFXPipeline(p))
-						compiled++;
-
-					// Prewarm standard alpha blend
-					p.bs.enable = 1;
-					p.bs.src_factor = 6; // SRC_ALPHA
-					p.bs.dst_factor = 7; // ONE_MINUS_SRC_ALPHA
-					p.bs.op = 0;         // ADD
-					if (GetTFXPipeline(p))
-						compiled++;
-
-					// Prewarm particle / explosion ROAA feedback loop (when tcc=1)
-					if (tcc == 1 && m_features.framebuffer_fetch)
-					{
-						p.feedback_loop_flags = FeedbackLoopFlag_ReadAndWriteRT;
-						if (GetTFXPipeline(p))
-							compiled++;
-					}
-
-					// Prewarm additive particle / glow blend (One, One, depth test without depth write)
-					p.feedback_loop_flags = FeedbackLoopFlag_None;
-					p.dss.zwe = false;
-					p.bs.src_factor = 14; // ONE
-					p.bs.dst_factor = 14; // ONE
-					if (GetTFXPipeline(p))
-						compiled++;
-				}
-			}
-		}
-	}
-
-	// Prewarm 2D HUD / Menu / Font / Screen-fade sprites (ZTST_ALWAYS = 1, no depth write, fst 0/1, tfx 0/4)
-	for (u8 tfx_idx = 0; tfx_idx < 2; ++tfx_idx)
-	{
-		const u8 tfx = (tfx_idx == 0) ? 0 : 4; // Modulate vs None (untextured fade/UI quads)
-		for (u8 tcc = 0; tcc <= 1; ++tcc)
-		{
-			for (u8 fst = 0; fst <= 1; ++fst)
-			{
-				PipelineSelector p;
-				p.topology = 1; // Sprite
-				p.rt = true;
-				p.ds = true;
-				p.ps.tfx = tfx;
-				p.ps.tcc = (tfx == 4) ? 0 : tcc;
-				p.ps.fst = (tfx == 4) ? 0 : fst;
-				p.ps.blend_hw = 1;
-				p.cms.wrgba = 0x0F;
-				p.dss.zwe = false;
-				p.dss.ztst = 1; // ZTST_ALWAYS
-
-				p.bs.enable = 0;
-				if (GetTFXPipeline(p))
-					compiled++;
-
-				p.bs.enable = 1;
-				p.bs.src_factor = 6; // SRC_ALPHA
-				p.bs.dst_factor = 7; // ONE_MINUS_SRC_ALPHA
-				p.bs.op = 0;         // ADD
-				if (GetTFXPipeline(p))
-					compiled++;
-			}
-		}
-	}
-
-	if (g_vulkan_shader_cache)
-	{
-		g_vulkan_shader_cache->FlushPipelineCache();
-	}
-
-	__android_log_print(ANDROID_LOG_INFO, "GodHandGS",
-		"[ShaderPrewarm] Complete: Prewarmed %u pipelines, flushed to vulkan_pipelines.bin", compiled);
-#endif
+	if (m_window_info.type != WindowInfo::Type::Surfaceless)
+		StartWarmup(true);
 
 	return true;
 }
@@ -2643,6 +2573,10 @@ void GSDeviceVK::Destroy()
 {
 	std::unique_lock lock(s_instance_mutex);
 
+	StopWarmup();
+	pcsx2gs::native::ReleaseDevice(this, false);
+	pcsx2gs::screen::ReleaseDevice(this, false);
+	pcsx2gs::tex::ReleaseDevice();
 	GSDevice::Destroy();
 
 	EndRenderPass();
@@ -2651,6 +2585,8 @@ void GSDeviceVK::Destroy()
 		ExecuteCommandBuffer(false);
 		WaitForGPUIdle();
 	}
+	pcsx2gs::native::ReleaseDevice(this, true);
+	pcsx2gs::screen::ReleaseDevice(this, true);
 
 	m_swap_chain.reset();
 
@@ -2757,6 +2693,10 @@ bool GSDeviceVK::SupportsExclusiveFullscreen() const
 void GSDeviceVK::DestroySurface()
 {
 	WaitForGPUIdle();
+#if defined(__ANDROID__)
+	if (g_vulkan_shader_cache)
+		g_vulkan_shader_cache->FlushPipelineCache();
+#endif
 	m_swap_chain.reset();
 }
 
@@ -2931,14 +2871,6 @@ void GSDeviceVK::EndPresent()
 	SubmitCommandBuffer(m_swap_chain.get());
 	MoveToNextCommandBuffer();
 	InvalidateCachedState();
-
-#if defined(__ANDROID__)
-	static uint32_t s_flushFrameCounter = 0;
-	if ((++s_flushFrameCounter % 1800) == 0 && g_vulkan_shader_cache)
-	{
-		g_vulkan_shader_cache->FlushPipelineCache();
-	}
-#endif
 }
 
 bool GSDeviceVK::IsPresenting() const
@@ -3233,7 +3165,7 @@ bool GSDeviceVK::CheckFeatures()
 	m_features.primitive_id = m_device_features.geometryShader;
 
 	m_features.prefer_new_textures = true;
-	m_features.provoking_vertex_last = m_optional_extensions.vk_ext_provoking_vertex;
+	m_features.provoking_vertex_last = false;
 	m_features.vs_expand = !GSConfig.DisableVertexShaderExpand;
 
 	if (!m_features.texture_barrier)
@@ -5576,9 +5508,12 @@ void GSDeviceVK::DestroyResources()
 
 VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 {
-	const auto it = m_tfx_vertex_shaders.find(sel.key);
-	if (it != m_tfx_vertex_shaders.end())
-		return it->second;
+	{
+		std::lock_guard<std::mutex> lock(m_tfx_mutex);
+		const auto it = m_tfx_vertex_shaders.find(sel.key);
+		if (it != m_tfx_vertex_shaders.end())
+			return it->second;
+	}
 
 	std::stringstream ss;
 	AddShaderHeader(ss);
@@ -5595,15 +5530,25 @@ VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	if (mod)
 		Vulkan::SetObjectName(m_device, mod, "TFX Vertex %08X", sel.key);
 
-	m_tfx_vertex_shaders.emplace(sel.key, mod);
+	std::lock_guard<std::mutex> lock(m_tfx_mutex);
+	const auto [it, inserted] = m_tfx_vertex_shaders.emplace(sel.key, mod);
+	if (!inserted)
+	{
+		if (mod != VK_NULL_HANDLE)
+			vkDestroyShaderModule(m_device, mod, nullptr);
+		return it->second;
+	}
 	return mod;
 }
 
 VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector& sel)
 {
-	const auto it = m_tfx_fragment_shaders.find(sel);
-	if (it != m_tfx_fragment_shaders.end())
-		return it->second;
+	{
+		std::lock_guard<std::mutex> lock(m_tfx_mutex);
+		const auto it = m_tfx_fragment_shaders.find(sel);
+		if (it != m_tfx_fragment_shaders.end())
+			return it->second;
+	}
 
 	std::stringstream ss;
 	AddShaderHeader(ss);
@@ -5676,7 +5621,14 @@ VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector
 	if (mod)
 		Vulkan::SetObjectName(m_device, mod, "TFX Fragment %016" PRIX64 "_%016" PRIX64, sel.key_hi, sel.key_lo);
 
-	m_tfx_fragment_shaders.emplace(sel, mod);
+	std::lock_guard<std::mutex> lock(m_tfx_mutex);
+	const auto [it, inserted] = m_tfx_fragment_shaders.emplace(sel, mod);
+	if (!inserted)
+	{
+		if (mod != VK_NULL_HANDLE)
+			vkDestroyShaderModule(m_device, mod, nullptr);
+		return it->second;
+	}
 	return mod;
 }
 
@@ -5809,13 +5761,234 @@ VkPipeline GSDeviceVK::CreateTFXPipeline(const PipelineSelector& p)
 
 VkPipeline GSDeviceVK::GetTFXPipeline(const PipelineSelector& p)
 {
-	const auto it = m_tfx_pipelines.find(p);
-	if (it != m_tfx_pipelines.end())
-		return it->second;
+	{
+		std::lock_guard<std::mutex> lock(m_tfx_mutex);
+		const auto it = m_tfx_pipelines.find(p);
+		if (it != m_tfx_pipelines.end())
+		{
+			if (pcsx2gs::prof::active())
+				pcsx2gs::prof::recordVkPipeline(p.vs.key, p.ps.key_hi, p.ps.key_lo,
+					p.IsRTFeedbackLoop(), p.dss.date != 0, true, 0u, false);
+			return it->second;
+		}
+	}
 
+	const bool dpPipe = pcsx2gs::prof::active();
+	const auto dpPipeT0 = dpPipe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	VkPipeline pipeline = CreateTFXPipeline(p);
-	m_tfx_pipelines.emplace(p, pipeline);
-	return pipeline;
+	if (dpPipe)
+	{
+		const uint64_t ns = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - dpPipeT0).count());
+		pcsx2gs::prof::recordVkPipeline(p.vs.key, p.ps.key_hi, p.ps.key_lo,
+			p.IsRTFeedbackLoop(), p.dss.date != 0, false, ns, pipeline == VK_NULL_HANDLE);
+	}
+	bool inserted = false;
+	VkPipeline result = VK_NULL_HANDLE;
+	{
+		std::lock_guard<std::mutex> lock(m_tfx_mutex);
+		const auto [it, ins] = m_tfx_pipelines.emplace(p, pipeline);
+		inserted = ins;
+		result = it->second;
+	}
+	if (!inserted)
+	{
+		if (pipeline != VK_NULL_HANDLE)
+			vkDestroyPipeline(m_device, pipeline, nullptr);
+		return result;
+	}
+	if (pipeline != VK_NULL_HANDLE)
+	{
+		m_warm_list.Learn(&p);
+	}
+	return result;
+}
+
+uint64_t GSDeviceVK::WarmTag() const
+{
+	FeatureSupport f = m_features;
+	f.provoking_vertex_last = m_optional_extensions.vk_ext_provoking_vertex;
+	const u8 line = m_optional_extensions.vk_ext_line_rasterization ? 1u : 0u;
+	uint64_t h = GSWarm::Hash(&f, sizeof(f));
+	h = GSWarm::Hash(&line, sizeof(line), h);
+	return h;
+}
+
+bool GSDeviceVK::SanitizeWarmSelector(PipelineSelector& p) const
+{
+	if (p.topology >= 3 || p.bs.op >= 3 || p.dss.ztst >= 4)
+		return false;
+	if (!m_features.vs_expand && p.vs.expand != GSHWDrawConfig::VSExpand::None)
+		return false;
+	if (!m_features.rov && (p.ps.rov_color || p.ps.rov_depth != GSHWDrawConfig::PS_ROV_DEPTH::NONE))
+		return false;
+	if (!m_features.primitive_id && p.ps.date == 3)
+		p.ps.date = 0;
+	if (!m_features.stencil_buffer && p.dss.date)
+	{
+		p.dss.date = 0;
+		p.dss.date_one = 0;
+	}
+	if (!m_features.texture_barrier && !m_features.framebuffer_fetch)
+	{
+		p.feedback_loop_flags &= ~FeedbackLoopFlag_ReadAndWriteRT;
+	}
+	else if (m_features.framebuffer_fetch && !UseFeedbackLoopLayout() && p.ps.IsFeedbackLoopRT())
+	{
+		// Match UpdateHWPipelineSelector: only shaders that actually read the RT need a feedback loop.
+		// Checking IsSWBlending() here wrongly forced ReadAndWriteRT on non-RT accumulation pipelines.
+		p.feedback_loop_flags |= FeedbackLoopFlag_ReadAndWriteRT;
+	}
+	if (!m_features.test_and_sample_depth)
+		p.feedback_loop_flags &= ~(FeedbackLoopFlag_ReadDepth | FeedbackLoopFlag_ReadAndWriteDepth);
+	if (p.ps.aa1 != GSHWDrawConfig::PS_AA1::NONE && !m_features.aa1)
+	{
+		p.ps.aa1 = GSHWDrawConfig::PS_AA1::NONE;
+		p.vs.expand = GSHWDrawConfig::VSExpand::None;
+	}
+	if (!m_features.dual_source_blend && p.bs.enable)
+	{
+		auto remap = [](u8 f) -> u8 {
+			if (f == SRC1_ALPHA) return SRC_ALPHA;
+			if (f == INV_SRC1_ALPHA) return INV_SRC_ALPHA;
+			if (f == SRC1_COLOR) return SRC_COLOR;
+			if (f == INV_SRC1_COLOR) return INV_SRC_COLOR;
+			return f;
+		};
+		const u8 ns = remap(p.bs.src_factor);
+		const u8 nd = remap(p.bs.dst_factor);
+		const u8 nsa = remap(p.bs.src_factor_alpha);
+		const u8 nda = remap(p.bs.dst_factor_alpha);
+		if (ns != p.bs.src_factor || nd != p.bs.dst_factor ||
+		    nsa != p.bs.src_factor_alpha || nda != p.bs.dst_factor_alpha)
+		{
+			p.bs.src_factor = ns;
+			p.bs.dst_factor = nd;
+			p.bs.src_factor_alpha = nsa;
+			p.bs.dst_factor_alpha = nda;
+			p.ps.no_color1 = 1;
+		}
+	}
+	p.bs.constant = 0;
+	return true;
+}
+
+void GSDeviceVK::WarmOne(const PipelineSelector& p)
+{
+	GetTFXPipeline(p);
+}
+
+void GSDeviceVK::StartWarmup(bool background)
+{
+	if (!GSWarm::Enabled() || !g_vulkan_shader_cache)
+		return;
+	const std::string shipped = Path::Combine(EmuFolders::Resources, "gs_warm/vulkan.bin");
+	const std::string learned = Path::Combine(EmuFolders::Cache, "ghr_warm_vulkan.bin");
+	const uint64_t tag = WarmTag();
+	m_warm_list.Open(1u, sizeof(PipelineSelector), tag, shipped, learned);
+
+	std::vector<std::string> items;
+	const bool fresh = g_vulkan_shader_cache->IsFresh();
+	if (fresh)
+		items = m_warm_list.Missing(m_warm_list.Forget());
+	else
+		items = m_warm_list.Missing();
+
+	// Shipped vulkan.bin may have entries captured on a different GPU (e.g. Steam Deck).
+	// Normalize all shipped selectors for the current mobile GPU features whenever our exact tag has none.
+	if (items.empty() && m_warm_list.ShippedCount() == 0 && (fresh || m_warm_list.LearnedCount() == 0))
+	{
+		std::vector<std::string> all = GSWarm::List::ReadAllFromFile(1u, sizeof(PipelineSelector), shipped);
+		items.reserve(all.size() * 2);
+		auto pushSanitized = [&](PipelineSelector cand) {
+			if (!SanitizeWarmSelector(cand))
+				return;
+			std::string encoded(reinterpret_cast<const char*>(&cand), sizeof(cand));
+			if (!m_warm_list.ContainsLearned(encoded.data()))
+				items.push_back(std::move(encoded));
+		};
+		for (const std::string& raw : all)
+		{
+			if (raw.size() != sizeof(PipelineSelector))
+				continue;
+			PipelineSelector sel;
+			std::memcpy(&sel, raw.data(), sizeof(PipelineSelector));
+			pushSanitized(sel);
+			// Mobile TBDR with framebuffer_fetch uses free SW colclip (colclip=1, colclip_hw=0)
+			// instead of HQ colclip_hw=1 textures, and !dual_source_blend keeps HW accumulation
+			// with blend_mix=0 and no_color1=1 (can_keep_hw_accu_no_dsb).
+			if (m_features.framebuffer_fetch && sel.ps.colclip_hw)
+			{
+				PipelineSelector freeColclip = sel;
+				freeColclip.ps.colclip_hw = 0;
+				freeColclip.ps.colclip = 1;
+				pushSanitized(freeColclip);
+			}
+			if (sel.ps.blend_mix != 0 &&
+			    (!m_features.dual_source_blend || GSConfig.AccurateBlendingUnit <= AccBlendLevel::Minimum))
+			{
+				PipelineSelector noMix = sel;
+				noMix.ps.blend_mix = 0;
+				noMix.ps.no_color1 = 1;
+				pushSanitized(noMix);
+			}
+			if (!m_features.vs_expand && sel.vs.expand != GSHWDrawConfig::VSExpand::None)
+			{
+				PipelineSelector noExpand = sel;
+				noExpand.vs.point_size = (sel.vs.expand == GSHWDrawConfig::VSExpand::Point) ? 1u : 0u;
+				noExpand.vs.expand = GSHWDrawConfig::VSExpand::None;
+				pushSanitized(noExpand);
+			}
+		}
+		std::sort(items.begin(), items.end());
+		items.erase(std::unique(items.begin(), items.end()), items.end());
+	}
+
+	if (items.empty())
+	{
+#if defined(__ANDROID__)
+		__android_log_print(ANDROID_LOG_INFO, "GodHandGS",
+			"[VulkanWarmup] Pipeline cache up-to-date (tag=0x%016llx, learned=%zu)",
+			static_cast<unsigned long long>(tag), m_warm_list.LearnedCount());
+#endif
+		return;
+	}
+
+#if defined(__ANDROID__)
+	__android_log_print(ANDROID_LOG_INFO, "GodHandGS",
+		"[VulkanWarmup] Starting %s warm-up of %zu pipelines on %u worker threads (tag=0x%016llx, fresh=%d)...",
+		background ? "background" : "foreground", items.size(), GSWarm::Threads(background),
+		static_cast<unsigned long long>(tag), fresh ? 1 : 0);
+#endif
+	m_warm_pool.Start(std::move(items), GSWarm::Threads(background), background, [this](const std::string& raw) {
+		if (raw.size() != sizeof(PipelineSelector))
+			return;
+		PipelineSelector sel;
+		std::memcpy(&sel, raw.data(), sizeof(PipelineSelector));
+		WarmOne(sel);
+	});
+}
+
+void GSDeviceVK::WaitForWarmup()
+{
+	m_warm_pool.Wait();
+}
+
+void GSDeviceVK::StopWarmup()
+{
+	m_warm_pool.Stop();
+	m_warm_list.Close();
+}
+
+void GSDeviceVK::GetWarmupProgress(size_t& done, size_t& total) const
+{
+	done = m_warm_pool.Done();
+	total = m_warm_pool.Total();
+}
+
+bool GSDeviceVK::IsWarmupRunning() const
+{
+	return m_warm_pool.Running();
 }
 
 bool GSDeviceVK::BindDrawPipeline(const PipelineSelector& p)
@@ -6266,6 +6439,8 @@ void GSDeviceVK::BeginRenderPass(VkRenderPass rp, const GSVector4i& rect)
 		nullptr};
 
 	m_command_buffer_render_passes++;
+	if (pcsx2gs::prof::active())
+		pcsx2gs::prof::recordRenderPass(pcsx2gs::prof::kRpTfx, 0u, 0u);
 	vkCmdBeginRenderPass(GetCurrentCommandBuffer(), &begin_info, VK_SUBPASS_CONTENTS_INLINE);
 }
 
@@ -6281,6 +6456,8 @@ void GSDeviceVK::BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, c
 		m_current_framebuffer, {{rect.x, rect.y}, {static_cast<u32>(rect.width()), static_cast<u32>(rect.height())}},
 		cv_count, cv};
 
+	if (pcsx2gs::prof::active())
+		pcsx2gs::prof::recordRenderPass(pcsx2gs::prof::kRpStretchRect, 1u, 0u);
 	vkCmdBeginRenderPass(GetCurrentCommandBuffer(), &begin_info, VK_SUBPASS_CONTENTS_INLINE);
 }
 

@@ -22,6 +22,7 @@
 
 extern "C" void godhand_set_thread_affinity_and_priority(const char* name, int primaryCore, int fallbackCore, int niceVal);
 extern "C" void godhand_perf_add_rawgif_ns(uint64_t ns);
+extern "C" void godhand_perf_add_nativedraw_ns(uint64_t ns);
 
 namespace
 {
@@ -91,6 +92,12 @@ namespace
     constexpr size_t kMaxPendingChunks = 256u;
     std::atomic<bool> s_enabledByDefault{false};
     std::atomic<bool> s_gpuByDefault{false};
+    std::atomic<uint32_t> g_gsPendingVSyncs{0u};
+    std::atomic<uint32_t> g_gsPendingChunks{0u};
+    std::atomic<uint64_t> g_gsPendingBytes{0u};
+    std::atomic<const char *> g_gsLiveStage{"idle"};
+    std::mutex g_gsVsyncWaitMutex;
+    std::condition_variable g_gsVsyncWaitCv;
 
     bool discardDraws()
     {
@@ -139,6 +146,7 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     m_queueChunkLimit = 64u;
     if (const char *limit = std::getenv("PS2X_GS_QUEUE_CHUNKS"))
         m_queueChunkLimit = static_cast<size_t>(std::clamp(std::atoi(limit), 1, static_cast<int>(kMaxPendingChunks)));
+    g_gsPendingVSyncs.store(0u, std::memory_order_release);
     m_open.reserve(kPublishBytes + 4096u);
     m_worker = std::thread([this]
                            { WorkerLoop(); });
@@ -151,6 +159,8 @@ GSThreadedBackend::~GSThreadedBackend()
         m_stop = true;
         m_pending.clear();
     }
+    g_gsPendingVSyncs.store(0u, std::memory_order_release);
+    g_gsVsyncWaitCv.notify_all();
     m_workCv.notify_all();
     if (m_worker.joinable())
         m_worker.join();
@@ -293,7 +303,10 @@ void GSThreadedBackend::PublishLocked()
         }
         m_doneCv.wait(lock, [&]
                       { return m_stop || m_pending.size() < m_queueChunkLimit; });
+        const size_t pushedBytes = m_open.size();
         m_pending.push_back(std::move(m_open));
+        g_gsPendingChunks.fetch_add(1u, std::memory_order_relaxed);
+        g_gsPendingBytes.fetch_add(pushedBytes, std::memory_order_relaxed);
         ++m_published;
         if (!m_spare.empty())
         {
@@ -340,7 +353,7 @@ void GSThreadedBackend::WorkerLoop()
 {
     ThreadNaming::SetCurrentThreadName("GSThread");
     ThreadPriority::RaiseCurrentThread(ThreadPriority::Level::AboveNormal);
-    godhand_set_thread_affinity_and_priority("GSThread", 6, 7, -20);
+    godhand_set_thread_affinity_and_priority("GSThread", 5, 4, -19);
     GSPrimitiveBatch draw;
     for (;;)
     {
@@ -356,15 +369,23 @@ void GSThreadedBackend::WorkerLoop()
             }
             chunk = std::move(m_pending.front());
             m_pending.pop_front();
+            const size_t poppedBytes = chunk.size();
+            uint32_t c = g_gsPendingChunks.load(std::memory_order_relaxed);
+            while (c > 0u && !g_gsPendingChunks.compare_exchange_weak(c, c - 1u, std::memory_order_relaxed)) {}
+            uint64_t b = g_gsPendingBytes.load(std::memory_order_relaxed);
+            while (b >= poppedBytes && !g_gsPendingBytes.compare_exchange_weak(b, b - poppedBytes, std::memory_order_relaxed)) {}
         }
         {
             std::lock_guard<std::mutex> exec(m_execMutex);
             Execute(chunk, draw);
+            g_gsLiveStage.store("idle", std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
             ++m_completed;
-            if (m_spare.size() < 64u)
+            const size_t cap = chunk.capacity();
+            constexpr size_t kMaxSpareChunkBytes = 1u * 1024u * 1024u;
+            if (m_spare.size() < 64u && cap <= kMaxSpareChunkBytes)
                 m_spare.push_back(std::move(chunk));
         }
         m_doneCv.notify_all();
@@ -429,10 +450,12 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
             m_inner->Present(readAt<GSPresentationRequest>(payload));
             break;
         case Op::Call:
+            g_gsLiveStage.store("call", std::memory_order_relaxed);
             (*readAt<const std::function<void()> *>(payload))();
             break;
         case Op::RawGif:
         {
+            g_gsLiveStage.store("RawGif", std::memory_order_relaxed);
             const auto gifStart = std::chrono::steady_clock::now();
             // PCSX2's GIF parser loads whole qwords with aligned vector loads; the queue packs records at any byte.
             if ((reinterpret_cast<uintptr_t>(payload) & 15u) != 0u)
@@ -452,11 +475,41 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
             break;
         }
         case Op::VSync:
+            g_gsLiveStage.store("VSync", std::memory_order_relaxed);
             m_inner->VSync(readAt<GSVSyncRegs>(payload));
+            {
+                uint32_t cur = g_gsPendingVSyncs.load(std::memory_order_relaxed);
+                while (cur > 0u && !g_gsPendingVSyncs.compare_exchange_weak(cur, cur - 1u, std::memory_order_release, std::memory_order_relaxed)) {}
+            }
+            g_gsVsyncWaitCv.notify_all();
             break;
         case Op::GsReset:
             m_inner->GsReset();
             break;
+        case Op::NativeDrawBegin:
+        {
+            const auto nativeStart = std::chrono::steady_clock::now();
+            NativeDraw draw;
+            if (nativeDrawPacketSize(static_cast<const uint8_t *>(payload), length, &draw))
+            {
+                draw.vertices = reinterpret_cast<const NativeDrawVertex *>(static_cast<const uint8_t *>(payload) + 16u +
+                                                                           8u * kNativeDrawHeadWords);
+                m_inner->NativeDrawBegin(draw);
+            }
+            const auto nativeEnd = std::chrono::steady_clock::now();
+            godhand_perf_add_nativedraw_ns(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(nativeEnd - nativeStart).count()));
+            break;
+        }
+        case Op::NativeDrawEnd:
+        {
+            const auto nativeStart = std::chrono::steady_clock::now();
+            m_inner->NativeDrawEnd();
+            const auto nativeEnd = std::chrono::steady_clock::now();
+            godhand_perf_add_nativedraw_ns(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(nativeEnd - nativeStart).count()));
+            break;
+        }
         }
     }
 }
@@ -603,14 +656,64 @@ void GSThreadedBackend::RawGif(const uint8_t *data, uint32_t sizeBytes)
 // The field ends: published at once, so the GS thread presents it without waiting for more GIF data.
 void GSThreadedBackend::VSync(const GSVSyncRegs &regs)
 {
+    g_gsPendingVSyncs.fetch_add(1u, std::memory_order_release);
     Enqueue(Op::VSync, &regs, sizeof(regs));
     std::lock_guard<std::mutex> lock(m_producerMutex);
     PublishLocked();
 }
 
+uint32_t GSThreadedBackend::PendingVSyncCount() noexcept
+{
+    return g_gsPendingVSyncs.load(std::memory_order_acquire);
+}
+
+extern "C" const char *godhand_gs_live_stage()
+{
+    return g_gsLiveStage.load(std::memory_order_relaxed);
+}
+
+extern "C" void godhand_gs_get_queue_stats(uint32_t *outChunks, uint64_t *outBytes)
+{
+    if (outChunks) *outChunks = g_gsPendingChunks.load(std::memory_order_relaxed);
+    if (outBytes) *outBytes = g_gsPendingBytes.load(std::memory_order_relaxed);
+}
+
+void GSThreadedBackend::WaitPendingVSyncBelow(uint32_t maxPending, std::chrono::microseconds timeout) noexcept
+{
+    if (g_gsPendingVSyncs.load(std::memory_order_acquire) < maxPending)
+        return;
+    std::unique_lock<std::mutex> lock(g_gsVsyncWaitMutex);
+    g_gsVsyncWaitCv.wait_for(lock, timeout, [maxPending]
+                             { return g_gsPendingVSyncs.load(std::memory_order_acquire) < maxPending; });
+}
+
 void GSThreadedBackend::GsReset()
 {
     Enqueue(Op::GsReset, nullptr, 0u);
+}
+
+void GSThreadedBackend::NativeDrawBegin(const NativeDraw &draw)
+{
+    if (!gsPcsx2NativeOn() && !draw.packetOmitted)
+        return;
+    thread_local std::vector<uint8_t> packet;
+    packet.clear();
+    appendNativeDrawPacket(packet, draw);
+    Enqueue(Op::NativeDrawBegin, packet.data(), static_cast<uint32_t>(packet.size()));
+}
+
+void GSThreadedBackend::NativeDrawRaw(const uint8_t *side, uint32_t bytes, const NativeDraw &draw)
+{
+    if (!gsPcsx2NativeOn() && !draw.packetOmitted)
+        return;
+    Enqueue(Op::NativeDrawBegin, side, bytes);
+}
+
+void GSThreadedBackend::NativeDrawEnd()
+{
+    if (!gsPcsx2NativeOn())
+        return;
+    Enqueue(Op::NativeDrawEnd, nullptr, 0u);
 }
 
 void GSThreadedBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
@@ -658,6 +761,12 @@ bool GSThreadedBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba
     bool result = false;
     RunOnWorker([&] { result = m_inner->ClearFramebuffer(context, rgba); });
     return result;
+}
+
+bool ps2xGsReadbackServing()
+{
+    std::lock_guard<std::mutex> lock(g_readback.mutex);
+    return g_readback.serving;
 }
 
 // Save state loaded: a readback being served or captured belongs to the session before it (the cache stays).

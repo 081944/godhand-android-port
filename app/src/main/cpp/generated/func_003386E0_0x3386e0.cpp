@@ -24,18 +24,16 @@ void func_003386E0_0x3386e0(uint8_t* __restrict rdram, R5900Context* __restrict 
     // 0x3386e4: 0x24060001  addiu       $a2, $zero, 0x1
     SET_GPR_S32(ctx, 6, (int32_t)ADD32(GPR_U32(ctx, 0), 1));
     // 0x3386e8: 0x8c430710  lw          $v1, 0x710($v0)
-    ctx->pc = 0x3386e8u;
     SET_GPR_S32(ctx, 3, (int32_t)FAST_READ32(0x3E0710u));
     // 0x3386ec: 0x54660005  bnel        $v1, $a2, . + 4 + (0x5 << 2)
-    ctx->pc = 0x3386ECu;
+    ctx->pc = 0x3386ecu;
     {
         const bool branch_taken_0x3386ec = (GPR_U64(ctx, 3) != GPR_U64(ctx, 6));
         if (branch_taken_0x3386ec) {
-            ctx->pc = 0x3386F0u;
             ctx->in_delay_slot = true;
             ctx->branch_pc = 0x3386ECu;
             // 0x3386f0: 0xa0850052  sb          $a1, 0x52($a0) (Delay Slot)
-            WRITE8(ADD32(GPR_U32(ctx, 4), 82), (uint8_t)GPR_U32(ctx, 5));
+            WRITE8_PC(ADD32(GPR_U32(ctx, 4), 82), (uint8_t)GPR_U32(ctx, 5), 0x3386f0u);
             ctx->in_delay_slot = false;
             ctx->pc = 0x338704u;
             goto label_338704;
@@ -44,26 +42,24 @@ void func_003386E0_0x3386e0(uint8_t* __restrict rdram, R5900Context* __restrict 
     // 0x3386f4: 0x3c02003e  lui         $v0, 0x3E
     SET_GPR_S32(ctx, 2, (int32_t)((uint32_t)62 << 16));
     // 0x3386f8: 0x8c430708  lw          $v1, 0x708($v0)
-    ctx->pc = 0x3386f8u;
     SET_GPR_S32(ctx, 3, (int32_t)FAST_READ32(0x3E0708u));
     // 0x3386fc: 0x5c600001  bgtzl       $v1, . + 4 + (0x1 << 2)
-    ctx->pc = 0x3386FCu;
+    ctx->pc = 0x3386fcu;
     {
         const bool branch_taken_0x3386fc = (GPR_S64(ctx, 3) > 0);
         if (branch_taken_0x3386fc) {
-            ctx->pc = 0x338700u;
             ctx->in_delay_slot = true;
             ctx->branch_pc = 0x3386FCu;
             // 0x338700: 0xa0850052  sb          $a1, 0x52($a0) (Delay Slot)
-            WRITE8(ADD32(GPR_U32(ctx, 4), 82), (uint8_t)GPR_U32(ctx, 5));
+            WRITE8_PC(ADD32(GPR_U32(ctx, 4), 82), (uint8_t)GPR_U32(ctx, 5), 0x338700u);
             ctx->in_delay_slot = false;
             ctx->pc = 0x338704u;
             goto label_338704;
         }
     }
+    ctx->pc = 0x338704u;
 label_338704:
     // 0x338704: 0x3e00008  jr          $ra
-    ctx->pc = 0x338704u;
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;

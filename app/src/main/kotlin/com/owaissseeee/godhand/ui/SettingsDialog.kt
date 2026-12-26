@@ -41,6 +41,7 @@ class SettingsDialog(
 ) : Dialog(context, R.style.Theme_GodHandFullscreenDialog) {
 
     private var activeTab = 0 // 0: Graphics, 1: Controls, 2: Sound, 3: Saves, 4: Cheats, 5: Logs
+    private var lastDeepProfileZip: File? = null
     private val tabButtons = mutableListOf<Button>()
     private lateinit var contentContainer: LinearLayout
     private lateinit var tabTitleTv: TextView
@@ -115,7 +116,8 @@ class SettingsDialog(
             "SOUND",
             "SAVES",
             "CHEATS",
-            "LOGS"
+            "LOGS",
+            "DEVELOPER"
         )
         val tabsContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -408,6 +410,10 @@ class SettingsDialog(
                 tabTitleTv.text = "LOGS"
                 tabSubtitleTv.text = "Real-time engine diagnostics, performance telemetry & spike logs"
             }
+            6 -> {
+                tabTitleTv.text = "DEVELOPER"
+                tabSubtitleTv.text = "Real-time async VIF / VU1 queue caps & backpressure tuning"
+            }
         }
 
         buildTabContent()
@@ -422,6 +428,7 @@ class SettingsDialog(
             3 -> buildSavesTab()
             4 -> buildCheatsTab()
             5 -> buildLogsTab()
+            6 -> buildDeveloperTab()
         }
     }
 
@@ -517,6 +524,18 @@ class SettingsDialog(
         }
 
         addSwitchRow(
+            "Thermal Auto-Resolution",
+            "Automatically steps down Internal Resolution only when Android reports heavy thermal throttling (Android 11+). Never alters 30/60 FPS pacing. (Default: OFF)",
+            settings.thermalAutoResolution
+        ) { enabled ->
+            settings.thermalAutoResolution = enabled
+            if (!enabled && isMidGame) {
+                val safeRes = if (!settings.ultraPotatoMode && settings.resolutionIdx == 0) 1 else settings.resolutionIdx
+                NativeBridge.setResolutionScale(safeRes)
+            }
+        }
+
+        addSwitchRow(
             "Ultra Potato Mode (Max FPS)",
             "CPU-focused Max FPS mode: unlocks the 0.5x resolution option above, skips shadows, cloth physics, heavy emitter particles, and audio reverb, uses nearest filtering, and trims texture cache. (Default: OFF)",
             settings.ultraPotatoMode
@@ -532,6 +551,95 @@ class SettingsDialog(
                 NativeBridge.setUltraPotatoMode(enabled)
             }
             buildTabContent()
+        }
+
+        addSectionHeader("IMAGE QUALITY & FILTERS")
+
+        addSpinnerRow(
+            "AMD CAS Sharpening",
+            listOf(
+                "Off",
+                "Sharpen Only (Default - Crisp & Fast)",
+                "Upscale + Sharpen"
+            ),
+            settings.casModeIdx
+        ) { pos ->
+            settings.casModeIdx = pos
+            if (isMidGame) {
+                NativeBridge.setGraphicsOption("cas", pos.toString())
+            }
+        }
+
+        addSpinnerRow(
+            "CAS Sharpness",
+            listOf("20%", "40% (Default)", "60%", "80%", "100%"),
+            ((settings.casSharpness - 20) / 20).coerceIn(0, 4)
+        ) { pos ->
+            val pct = (pos + 1) * 20
+            settings.casSharpness = pct
+            if (isMidGame) {
+                NativeBridge.setGraphicsOption("cas_sharpness", pct.toString())
+            }
+        }
+
+        addSwitchRow(
+            "Anti-Aliasing (FXAA)",
+            "Softens jagged edges at low GPU cost. Off by default for maximum FPS.",
+            settings.fxaaEnabled
+        ) { enabled ->
+            settings.fxaaEnabled = enabled
+            if (isMidGame) {
+                NativeBridge.setGraphicsOption("fxaa", if (enabled) "1" else "0")
+            }
+        }
+
+        addSpinnerRow(
+            "Texture Filtering",
+            listOf("Nearest (Crisp / Fast)", "Bilinear (Forced Smooth)", "PS2 Default (Recommended)"),
+            settings.textureFilteringIdx
+        ) { pos ->
+            settings.textureFilteringIdx = pos
+            if (isMidGame) {
+                NativeBridge.setGraphicsOption("anisotropy", "0")
+                NativeBridge.setGraphicsOption("texture_filtering", pos.toString())
+            }
+        }
+
+        addSpinnerRow(
+            "Blending Accuracy",
+            listOf("Minimum (Fast Default)", "Basic (Better Bloom & Shadows)"),
+            settings.blendingIdx
+        ) { pos ->
+            settings.blendingIdx = pos
+            if (isMidGame) {
+                NativeBridge.setGraphicsOption("blending", pos.toString())
+            }
+        }
+
+        addSwitchRow(
+            "Character Detail (High-Poly LOD)",
+            "Prevents characters from dropping to low-poly LOD meshes at distance. Default ON for Mid-Range & High-End.",
+            settings.characterDetailEnabled
+        ) { enabled ->
+            settings.characterDetailEnabled = enabled
+            if (isMidGame) {
+                NativeBridge.setCharacterDetailEnabled(enabled)
+            }
+        }
+
+        addSpinnerRow(
+            "Smoke & Dust Filter",
+            listOf(
+                "Full (Default on Mid/High-End)",
+                "Reduced (50% Smoke & No Heat-Haze)",
+                "Off (Default on Potato - Max Combat FPS)"
+            ),
+            settings.smokeFilterIdx
+        ) { pos ->
+            settings.smokeFilterIdx = pos
+            if (isMidGame) {
+                NativeBridge.setSmokeFilterMode(pos)
+            }
         }
 
         addSectionHeader("HD CUSTOM TEXTURE INJECTION")
@@ -1272,6 +1380,14 @@ class SettingsDialog(
                 NativeBridge.setCheatBool("always_run", checked)
             },
             CheatToggleItem(
+                title = "Azel Dodge (Fast Quick-Step)",
+                subtitle = "Gives Gene Azel's fast long-distance dodge (auto-active when Play As Azel)",
+                isChecked = settings.cheatAzelDodge
+            ) { checked ->
+                settings.cheatAzelDodge = checked
+                NativeBridge.setCheatBool("azel_dodge", checked)
+            },
+            CheatToggleItem(
                 title = "Freeze Roulette Timer",
                 subtitle = "Locks the Roulette wheel countdown at infinite time when enabled",
                 isChecked = settings.cheatFreezeRoulette
@@ -1313,6 +1429,18 @@ class SettingsDialog(
 
         // Section 4: Cosmetics, Casino & Unlockables
         addSectionHeader("🎭 COSMETICS, CASINO & UNLOCKS")
+
+        addSpinnerRow(
+            "Play As (Die & retry or checkpoint / cutscene to apply)",
+            listOf(
+                "Gene (Default Hero)",
+                "Azel (Rival Devil Hand - Model, Combat, Voice & Cutscenes)"
+            ),
+            settings.cheatPlayAsCharacter
+        ) { pos ->
+            settings.cheatPlayAsCharacter = pos
+            NativeBridge.setCheatInt("play_as_character", pos)
+        }
 
         addSpinnerRow(
             "Gene Costume (Die & retry or checkpoint to apply)",
@@ -1399,12 +1527,22 @@ class SettingsDialog(
         }
 
         fun fetchSessionLogs() {
-            val logs = NativeBridge.getSessionSpikeLog()
-            if (logs.isNullOrBlank()) {
-                logView.text = "[SESSION FREEZE & SPIKE LOG]\nNo performance spikes or engine freezes recorded in this session.\nGod Hand engine is running at full console speed."
-            } else {
-                logView.text = "[SESSION FREEZE & SPIKE LOG - PERSISTENT]\n" + logs
+            com.owaissseeee.godhand.GodHandCrashHelper.syncOsExitReasons(context)
+            val crashLog = try { NativeBridge.getCrashLog() } catch (_: Throwable) { null }
+            val spikeLog = try { NativeBridge.getSessionSpikeLog() } catch (_: Throwable) { null }
+
+            val sb = StringBuilder()
+            if (!crashLog.isNullOrBlank()) {
+                sb.append("[CRASH & ABNORMAL EXIT LOG]\n")
+                sb.append(crashLog.trim()).append("\n\n")
             }
+            sb.append("[SESSION FREEZE & SPIKE LOG - PERSISTENT]\n")
+            if (spikeLog.isNullOrBlank()) {
+                sb.append("No performance spikes or engine freezes recorded in this APK session.")
+            } else {
+                sb.append(spikeLog.trim())
+            }
+            logView.text = sb.toString()
         }
 
         val btnRefresh = Button(context).apply {
@@ -1431,9 +1569,9 @@ class SettingsDialog(
             setBackgroundResource(R.drawable.btn_god_hand_secondary)
             setTextColor(0xFFCBD5E1.toInt())
             setOnClickListener {
-                NativeBridge.clearSessionSpikeLog()
-                logView.text = "[SESSION SPIKE LOG CLEARED]"
-                Toast.makeText(context, "Session log cleared", Toast.LENGTH_SHORT).show()
+                com.owaissseeee.godhand.GodHandCrashHelper.clearAllLogs(context)
+                logView.text = "[SESSION & CRASH LOGS CLEARED]"
+                Toast.makeText(context, "All session & crash logs cleared", Toast.LENGTH_SHORT).show()
             }
         }
         val btnSysLogcat = Button(context).apply {
@@ -1504,7 +1642,37 @@ class SettingsDialog(
         }
         contentContainer.addView(btnGsDump, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 38.dpToPx()
-        ).apply { setMargins(0, 4.dpToPx(), 0, 8.dpToPx()) })
+        ).apply { setMargins(0, 4.dpToPx(), 0, 4.dpToPx()) })
+
+        val btnLogsDeepExport = Button(context).apply {
+            text = "📦 1-TAP EXPORT DEEP PROFILE (.zip)"
+            textSize = 11f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setBackgroundResource(R.drawable.btn_god_hand_primary)
+            setTextColor(0xFFFDE047.toInt())
+            setOnClickListener {
+                Toast.makeText(context, "Building Deep Profile ZIP...", Toast.LENGTH_SHORT).show()
+                isEnabled = false
+                Thread {
+                    val res = com.owaissseeee.godhand.DeepProfilerExporter.export(context, settings)
+                    logView.post {
+                        isEnabled = true
+                        if (res.ok && res.zipFile != null) {
+                            lastDeepProfileZip = res.zipFile
+                            logView.text = "[DEEP PROFILE EXPORTED]\n${res.message}\n(Path copied to clipboard — share via DEVELOPER -> SHARE ZIP)\n\n" + logView.text
+                            Toast.makeText(context, "📦 ${res.message}", Toast.LENGTH_LONG).show()
+                            com.owaissseeee.godhand.DeepProfilerExporter.shareZip(context, res.zipFile)
+                        } else {
+                            logView.text = "[DEEP PROFILE EXPORT FAILED]\n${res.message}\n\n" + logView.text
+                            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+            }
+        }
+        contentContainer.addView(btnLogsDeepExport, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 38.dpToPx()
+        ).apply { setMargins(0, 2.dpToPx(), 0, 8.dpToPx()) })
 
         val logScroll = ScrollView(context).apply {
             isNestedScrollingEnabled = true
@@ -1522,6 +1690,222 @@ class SettingsDialog(
         ))
 
         fetchSessionLogs() // Instantaneous! 0 ms!
+    }
+
+    // ==========================================
+    // 6. DEVELOPER TAB
+    // ==========================================
+    private fun buildDeveloperTab() {
+        addSectionHeader("DEEP PROFILER (0% COST WHEN OFF)")
+
+        val profStatusTv = TextView(context).apply {
+            textSize = 10.5f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(0xFFFDE68A.toInt())
+            setBackgroundColor(0xFF100A06.toInt())
+            setPadding(10.dpToPx(), 8.dpToPx(), 10.dpToPx(), 8.dpToPx())
+        }
+        fun refreshProfSummary() {
+            val txt = try { NativeBridge.getDeepProfilerSummary() } catch (_: Throwable) { null }
+            profStatusTv.text = txt ?: if (settings.deepProfilerEnabled) {
+                "Profiler: ON (waiting for frames...)"
+            } else {
+                "Profiler: OFF (0% overhead — no thread, no GPU timestamps, no table wrap)"
+            }
+        }
+        refreshProfSummary()
+        contentContainer.addView(profStatusTv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(0, 2.dpToPx(), 0, 6.dpToPx()) })
+
+        fun syncDeepProfState() {
+            try {
+                NativeBridge.setDeepProfilerMissingVuDir(
+                    com.owaissseeee.godhand.DeepProfilerExporter.getMissingVuDumpDir(context).absolutePath
+                )
+                NativeBridge.setDeepProfilerEnabled(settings.deepProfilerEnabled, settings.deepProfilerFlags())
+            } catch (_: Throwable) {}
+            refreshProfSummary()
+        }
+
+        addSwitchRow(
+            "Enable Deep Profiler",
+            "Default OFF (zero overhead). Captures CPU/GPU/EE/VU1/GS/shaders/TBDR/DMA/IOP/audio, uncompiled funcs, and merged drop/freeze anomalies.",
+            settings.deepProfilerEnabled
+        ) { enabled ->
+            settings.deepProfilerEnabled = enabled
+            syncDeepProfState()
+        }
+
+        addSwitchRow(
+            "Exact Dispatched Function Timing",
+            "Wraps dispatch table dynamically while profiler is ON for exact calls, self/inclusive ms, max ms, and caller edges. Restored when OFF.",
+            settings.deepProfilerExactFuncs
+        ) { enabled ->
+            settings.deepProfilerExactFuncs = enabled
+            if (settings.deepProfilerEnabled) syncDeepProfState()
+        }
+
+        addSwitchRow(
+            "Capture Missing VU1/VU0 Microprograms",
+            "Saves raw ≤16 KB .bin files for uncompiled VU images into the exported ZIP for future AOT compilation.",
+            settings.deepProfilerCaptureMissingVu1
+        ) { enabled ->
+            settings.deepProfilerCaptureMissingVu1 = enabled
+            if (settings.deepProfilerEnabled) syncDeepProfState()
+        }
+
+        val profBtnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 6.dpToPx(), 0, 4.dpToPx())
+        }
+        val btnExportProf = Button(context).apply {
+            text = "📦 EXPORT PROFILE (.zip)"
+            textSize = 10.5f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setBackgroundResource(R.drawable.btn_god_hand_primary)
+            setTextColor(0xFFFFFFFF.toInt())
+        }
+        val btnShareProf = Button(context).apply {
+            text = "📤 SHARE ZIP"
+            textSize = 10.5f
+            setBackgroundResource(R.drawable.btn_god_hand_secondary)
+            setTextColor(0xFF38BDF8.toInt())
+            isEnabled = (lastDeepProfileZip?.exists() == true)
+            setOnClickListener {
+                val zf = lastDeepProfileZip
+                if (zf == null || !com.owaissseeee.godhand.DeepProfilerExporter.shareZip(context, zf)) {
+                    Toast.makeText(context, "Export a profile ZIP first.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        btnExportProf.setOnClickListener {
+            btnExportProf.isEnabled = false
+            profStatusTv.text = "Exporting REPORT.md, JSON, CSV, missing items, logcat & ZIP..."
+            Thread {
+                val res = com.owaissseeee.godhand.DeepProfilerExporter.export(context, settings)
+                btnExportProf.post {
+                    btnExportProf.isEnabled = true
+                    if (res.ok && res.zipFile != null) {
+                        lastDeepProfileZip = res.zipFile
+                        btnShareProf.isEnabled = true
+                        profStatusTv.text = "✅ ${res.message}\n(Path copied to clipboard)"
+                        Toast.makeText(context, "📦 ${res.message}", Toast.LENGTH_LONG).show()
+                    } else {
+                        profStatusTv.text = "❌ ${res.message}"
+                        Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+        }
+        val btnProfRefresh = Button(context).apply {
+            text = "🔄 REFRESH"
+            textSize = 10.5f
+            setBackgroundResource(R.drawable.btn_god_hand_secondary)
+            setTextColor(0xFFFDE047.toInt())
+            setOnClickListener { refreshProfSummary() }
+        }
+        val btnProfReset = Button(context).apply {
+            text = "🗑 RESET"
+            textSize = 10.5f
+            setBackgroundResource(R.drawable.btn_god_hand_secondary)
+            setTextColor(0xFFCBD5E1.toInt())
+            setOnClickListener {
+                try { NativeBridge.resetDeepProfiler() } catch (_: Throwable) {}
+                refreshProfSummary()
+                Toast.makeText(context, "Deep Profiler session reset", Toast.LENGTH_SHORT).show()
+            }
+        }
+        profBtnRow.addView(btnExportProf, LinearLayout.LayoutParams(0, 36.dpToPx(), 1.6f).apply { setMargins(0, 0, 3.dpToPx(), 0) })
+        profBtnRow.addView(btnShareProf, LinearLayout.LayoutParams(0, 36.dpToPx(), 1.0f).apply { setMargins(3.dpToPx(), 0, 3.dpToPx(), 0) })
+        profBtnRow.addView(btnProfRefresh, LinearLayout.LayoutParams(0, 36.dpToPx(), 0.9f).apply { setMargins(3.dpToPx(), 0, 3.dpToPx(), 0) })
+        profBtnRow.addView(btnProfReset, LinearLayout.LayoutParams(0, 36.dpToPx(), 0.8f).apply { setMargins(3.dpToPx(), 0, 0, 0) })
+        contentContainer.addView(profBtnRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(0, 0, 0, 12.dpToPx()) })
+
+        addSectionHeader("ASYNC VIF / VU1 QUEUE LIMITS (REAL-TIME)")
+
+        val statusTv = TextView(context).apply {
+            textSize = 11f
+            setTextColor(0xFF94A3B8.toInt())
+            setPadding(4.dpToPx(), 2.dpToPx(), 4.dpToPx(), 8.dpToPx())
+        }
+        fun refreshStatusText() {
+            val depth = try { NativeBridge.getAsyncVifQueueDepth() } catch (_: Throwable) { 0 }
+            val jobs = settings.devMaxQueuedJobs
+            val gifMb = (settings.devMaxQueuedGifKb / 1024).coerceIn(1, 32)
+            statusTv.text = "Live VU1 Queue: Q$depth  |  Active Limits: kMaxQueuedJobs=$jobs, kMaxQueuedGifBytes=${gifMb} MB (Defaults: 12 / 6 MB)"
+        }
+        refreshStatusText()
+        contentContainer.addView(statusTv)
+
+        addSliderRow(
+            "kMaxQueuedJobs (Async VU1 Job Cap)",
+            settings.devMaxQueuedJobs,
+            min = 1,
+            max = 128,
+            unit = " jobs"
+        ) { jobs ->
+            settings.devMaxQueuedJobs = jobs
+            NativeBridge.setAsyncVifQueueLimits(jobs, settings.devMaxQueuedGifKb * 1024)
+            refreshStatusText()
+        }
+
+        val currentGifMb = (settings.devMaxQueuedGifKb / 1024).coerceIn(1, 32)
+        addSliderRow(
+            "kMaxQueuedGifBytes (GIF Staging Cap)",
+            currentGifMb,
+            min = 1,
+            max = 32,
+            unit = " MB"
+        ) { mb ->
+            val kb = mb * 1024
+            settings.devMaxQueuedGifKb = kb
+            NativeBridge.setAsyncVifQueueLimits(settings.devMaxQueuedJobs, kb * 1024)
+            refreshStatusText()
+        }
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8.dpToPx(), 0, 4.dpToPx())
+        }
+        val btnReset = Button(context).apply {
+            text = "RESET DEFAULTS (12 / 6 MB)"
+            textSize = 11f
+            setTextColor(0xFFD4AF37.toInt())
+            background = GradientDrawable().apply {
+                setColor(0xFF1E293B.toInt())
+                cornerRadius = 6f.dpToPx()
+                setStroke(1.dpToPx(), 0xFFD4AF37.toInt())
+            }
+            setPadding(12.dpToPx(), 8.dpToPx(), 12.dpToPx(), 8.dpToPx())
+            setOnClickListener {
+                settings.devMaxQueuedJobs = 12
+                settings.devMaxQueuedGifKb = 6144
+                NativeBridge.setAsyncVifQueueLimits(12, 6144 * 1024)
+                buildTabContent()
+            }
+        }
+        val btnRefresh = Button(context).apply {
+            text = "REFRESH LIVE QUEUE"
+            textSize = 11f
+            setTextColor(0xFFE2E8F0.toInt())
+            background = GradientDrawable().apply {
+                setColor(0xFF1E293B.toInt())
+                cornerRadius = 6f.dpToPx()
+                setStroke(1.dpToPx(), 0xFF475569.toInt())
+            }
+            setPadding(12.dpToPx(), 8.dpToPx(), 12.dpToPx(), 8.dpToPx())
+            setOnClickListener { refreshStatusText() }
+        }
+        btnRow.addView(btnReset, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = 10.dpToPx() })
+        btnRow.addView(btnRefresh, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        contentContainer.addView(btnRow)
     }
 
     // ==========================================

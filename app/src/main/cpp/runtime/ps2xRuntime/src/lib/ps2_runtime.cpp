@@ -1,4 +1,5 @@
 #include "runtime/ps2_async_vif.h"
+#include "runtime/deep_profiler.h"
 #include "ps2_runtime.h"
 #include "ps2_module_table.h"
 #include "runtime/ps2_save_state.h"
@@ -769,14 +770,20 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     outHeight = s_lastHeight = height;
 }
 
+namespace
+{
+    alignas(64) PS2Runtime::RecompiledFunction g_fastJumpTable[2097152] = {};
+    std::atomic<bool> g_fastJumpTableInitialized{false};
+    void initFastJumpTable();
+}
+
 PS2Runtime::PS2Runtime()
 {
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
 
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
-    m_schedulerTransferPtr = m_eeScheduler->transferPendingPtr();
-    m_schedulerUnwindingPtr = m_eeScheduler->unwindingPtr();
+    m_schedulerStatePtr = m_eeScheduler->dispatchStatePtr();
     m_guestJumpSerialPtr = &g_guestJumpSerial;
 
     // Assign rather than memset: R5900Context's constructor zeroes itself and
@@ -964,10 +971,18 @@ namespace
                           const char *what, uint32_t startPc, uint64_t startCycles)
     {
         uint32_t slices = 1u;
+        const uint64_t firstEnd = vu1.state().cycles;
+        // execute() may reset m_cycle to 0 when scheduler wasn't clean; guard against bogus huge deltas.
+        uint64_t totalCycles = (firstEnd >= startCycles && (firstEnd - startCycles) <= (kVu1Slice * 4u))
+                                   ? (firstEnd - startCycles)
+                                   : firstEnd;
         while (ps2xVu1LastRunHitBudget() && slices < kVu1MaxSlices)
         {
+            const uint64_t sliceStart = vu1.state().cycles;
             vu1.resume(memory.getVU1Code(), PS2_VU1_CODE_SIZE, memory.getVU1Data(), PS2_VU1_DATA_SIZE, gs, &memory,
                        top, itop, kVu1Slice);
+            const uint64_t sliceEnd = vu1.state().cycles;
+            totalCycles += (sliceEnd >= sliceStart) ? (sliceEnd - sliceStart) : sliceEnd;
             ++slices;
         }
         if (slices == 1u)
@@ -976,10 +991,13 @@ namespace
         static std::atomic<uint32_t> longRuns{0u};
         const uint32_t n = longRuns.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (n <= 16u || (n & 1023u) == 0u)
-            std::fprintf(stderr, "[vu1] %s 0x%04x (top %u) ran %llu VU cycles in %u slice(s) of %u: %s (long runs so far: %u)\n",
-                         what, startPc, top, static_cast<unsigned long long>(vu1.state().cycles - startCycles), slices,
+        {
+            std::fprintf(stderr, "[vu1] %s 0x%04x (top %u, vi8=0x%x) ran %llu VU cycles in %u slice(s) of %u: %s (long runs so far: %u)\n",
+                         what, startPc, top, static_cast<unsigned>(static_cast<uint16_t>(vu1.state().vi[8])),
+                         static_cast<unsigned long long>(totalCycles), slices,
                          kVu1Slice, cut ? "STILL RUNNING at the cap, cut off; the next MSCAL restarts VU1 and the rest of this batch is lost"
                                         : "finished (formerly cut off at the first slice)", n);
+        }
     }
 }
 
@@ -1144,9 +1162,6 @@ extern uint32_t g_ps2xEeLoopCycles;
 
 namespace
 {
-    alignas(64) PS2Runtime::RecompiledFunction g_fastJumpTable[2097152] = {};
-    std::atomic<bool> g_fastJumpTableInitialized{false};
-
     void initFastJumpTable()
     {
         bool expected = false;
@@ -1154,11 +1169,54 @@ namespace
         if (g_ps2RecompiledFunctionTableBase == 0x100000u && g_ps2RecompiledFunctionTableSlotCount <= 2097152) {
             const uint32_t baseSlot = g_ps2RecompiledFunctionTableBase >> 2;
             for (uint32_t i = 0; i < g_ps2RecompiledFunctionTableSlotCount; ++i) {
-                if (g_ps2RecompiledFunctionTable[i]) {
+                if (g_ps2RecompiledFunctionTable[i] && g_fastJumpTable[baseSlot + i] == nullptr) {
                     g_fastJumpTable[baseSlot + i] = g_ps2RecompiledFunctionTable[i];
                 }
             }
         }
+    }
+}
+
+extern "C" void ps2_runtime_wrap_fast_jump_table(
+    uint32_t baseAddr,
+    uint32_t slotCount,
+    PS2Runtime::RecompiledFunction wrapper,
+    PS2Runtime::RecompiledFunction *outSaved)
+{
+    initFastJumpTable();
+    if (!wrapper || !outSaved || (baseAddr & 3u) != 0u)
+        return;
+    const uint32_t baseSlot = baseAddr >> 2;
+    if (baseSlot >= 2097152u)
+        return;
+    const uint32_t count = std::min(slotCount, 2097152u - baseSlot);
+    PS2Runtime::RecompiledFunction prev = nullptr;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const PS2Runtime::RecompiledFunction cur = g_fastJumpTable[baseSlot + i];
+        outSaved[i] = cur;
+        if (cur && cur != wrapper && cur != prev)
+            g_fastJumpTable[baseSlot + i] = wrapper;
+        prev = cur;
+    }
+}
+
+extern "C" void ps2_runtime_unwrap_fast_jump_table(
+    uint32_t baseAddr,
+    uint32_t slotCount,
+    PS2Runtime::RecompiledFunction wrapper,
+    const PS2Runtime::RecompiledFunction *saved)
+{
+    if (!wrapper || !saved || (baseAddr & 3u) != 0u)
+        return;
+    const uint32_t baseSlot = baseAddr >> 2;
+    if (baseSlot >= 2097152u)
+        return;
+    const uint32_t count = std::min(slotCount, 2097152u - baseSlot);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (saved[i] && g_fastJumpTable[baseSlot + i] == wrapper)
+            g_fastJumpTable[baseSlot + i] = saved[i];
     }
 }
 
@@ -1414,6 +1472,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
                                       elfCrc32Valid);
 
     initFastJumpTable();
+    m_fastJumpTablePtr = g_fastJumpTable;
     RUNTIME_LOG("ELF file loaded successfully. Entry point: 0x" << std::hex << m_cpuContext.pc << std::dec);
     return true;
 }
@@ -1516,7 +1575,7 @@ namespace
     PS2Runtime::RecompiledFunction anyFunction(uint32_t address)
     {
         const uint32_t phys = address & 0x01FFFFFFu;
-        if (__builtin_expect(phys < 0x00800000u, 1))
+        if (__builtin_expect(phys < 0x00800000u && (phys & 3u) == 0u, 1))
         {
             if (__builtin_expect(!g_fastJumpTableInitialized.load(std::memory_order_relaxed), 0)) {
                 initFastJumpTable();
@@ -1653,15 +1712,28 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
         return fn;
     }
 
-    std::cerr << "Error: No exact recompiled function for guest PC 0x" << std::hex << address
-              << " tableBase=0x" << g_ps2RecompiledFunctionTableBase
-              << " tableEnd=0x" << g_ps2RecompiledFunctionTableEnd
-              << " codeRegion=" << (m_memory.isCodeAddress(address) ? "yes" : "no")
-              << " trace=" << formatDispatchHistory()
-              << std::dec << std::endl;
+    static std::atomic<uint32_t> s_missingLogCount{0u};
+    static std::atomic<uint32_t> s_lastLoggedPc{0u};
+    const uint32_t prevLoggedPc = s_lastLoggedPc.exchange(address, std::memory_order_relaxed);
+    const uint32_t logIdx = (prevLoggedPc != address || s_missingLogCount.load(std::memory_order_relaxed) < 4u)
+                                ? s_missingLogCount.fetch_add(1u, std::memory_order_relaxed)
+                                : 64u;
+    if (logIdx < 24u)
+    {
+        std::cerr << "Error: No exact recompiled function for guest PC 0x" << std::hex << address
+                  << " tableBase=0x" << g_ps2RecompiledFunctionTableBase
+                  << " tableEnd=0x" << g_ps2RecompiledFunctionTableEnd
+                  << " codeRegion=" << (m_memory.isCodeAddress(address) ? "yes" : "no")
+                  << " trace=" << formatDispatchHistory()
+                  << std::dec << '\n';
+    }
+    if (godhand::deepprof::active())
+        godhand::deepprof::recordMissingGuestFunc(address, 0u, 3u, false);
 
     static RecompiledFunction missingFunction = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        static std::atomic<uint32_t> s_spinPc{0u};
+        static std::atomic<uint32_t> s_spinHits{0u};
         const uint32_t badPc = ctx->pc;
         runtime->reportMissingFunction(rdram,
                                        ctx,
@@ -1669,6 +1741,23 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
                                        0u,
                                        PS2Runtime::GuestBranchKind::IndirectJump,
                                        "dispatch");
+        if (ctx->pc == badPc)
+        {
+            const uint32_t prevSpinPc = s_spinPc.exchange(badPc, std::memory_order_relaxed);
+            const uint32_t hits = (prevSpinPc == badPc)
+                                      ? (s_spinHits.fetch_add(1u, std::memory_order_relaxed) + 1u)
+                                      : (s_spinHits.store(1u, std::memory_order_relaxed), 1u);
+            if (hits >= 64u && (hits & 0x3Fu) == 0u)
+            {
+                if (godhand::deepprof::active())
+                    godhand::deepprof::recordMissingGuestFunc(badPc, 0u, 3u, true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        else
+        {
+            s_spinHits.store(0u, std::memory_order_relaxed);
+        }
     };
 
     return missingFunction;
@@ -1882,6 +1971,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         ++g_guestJumpSerial;
         if (!hasFunction(targetPc))
         {
+            if (godhand::deepprof::active())
+                godhand::deepprof::recordMissingGuestFunc(targetPc, sourcePc, static_cast<uint32_t>(kind), false);
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
         }
 
@@ -1892,6 +1983,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     RecompiledFunction targetFn = anyFunction(targetPc);
     if (__builtin_expect(!targetFn, 0))
     {
+        if (godhand::deepprof::active())
+            godhand::deepprof::recordMissingGuestFunc(targetPc, sourcePc, static_cast<uint32_t>(kind), false);
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
         const MissingFunctionPolicy policy = missingFunctionPolicy();
@@ -1922,7 +2015,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     pushBranchEvent(1u, targetPc, ctx->pc, ctx, fallthroughPc);
 #endif
 
-    if (__builtin_expect(m_eeScheduler->transferPending() || m_eeScheduler->unwinding() || isStopRequested() || ctx->pc == 0u, 0))
+    if (__builtin_expect(m_schedulerStatePtr->load(std::memory_order_relaxed) != 0u || ctx->pc == 0u, 0))
     {
         return false;
     }
@@ -3087,6 +3180,12 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 void PS2Runtime::run()
 {
     m_stopRequested.store(false, std::memory_order_relaxed);
+    if (m_eeScheduler)
+    {
+        m_eeScheduler->setStopDispatchFlag(false);
+    }
+    initFastJumpTable();
+    m_fastJumpTablePtr = g_fastJumpTable;
     ps2_stubs::resetSifState();
     resetIop();
     ps2_stubs::resetAudioStubState();

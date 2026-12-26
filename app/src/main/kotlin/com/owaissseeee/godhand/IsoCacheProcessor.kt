@@ -143,8 +143,14 @@ class IsoCacheProcessor(private val context: Context) {
         try {
             val resDir = File(cacheDir, "resources")
             val tfx = File(resDir, "shaders/vulkan/tfx.glsl")
-            if (!tfx.exists() || tfx.length() == 0L) {
+            val nativeDraw = File(resDir, "shaders/vulkan/native_draw.glsl")
+            val nativeScreen = File(resDir, "shaders/vulkan/native_screen.glsl")
+            if (!tfx.exists() || tfx.length() == 0L || !nativeDraw.exists() || nativeDraw.length() == 0L || !nativeScreen.exists() || nativeScreen.length() == 0L) {
                 copyAssetFolder("resources", resDir)
+            }
+            val warmList = File(resDir, "gs_warm/vulkan.bin")
+            if (!warmList.exists() || warmList.length() == 0L) {
+                copyAssetFolder("resources/gs_warm", File(resDir, "gs_warm"))
             }
             // Ensure MODULES/IRX.IMS is unpacked if present
             val ims = File(cacheDir, "MODULES/IRX.IMS")

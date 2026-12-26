@@ -1,5 +1,7 @@
 #include "godhand/function_hooks.h"
+#include "godhand/azel_character.h"
 #include "godhand/frame_patches.h"
+#include "kamite/audio/spu2.h"
 #include "godhand/godhand_perf.h"
 #include "godhand/freeze_watchdog.h"
 #include "godhand/log.h"
@@ -10,6 +12,8 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_save_state.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/deep_profiler.h"
+#include "runtime/ps2_async_vif.h"
 #include "ps2_runtime.h"
 // Guest RAM ranges the runtime reserves for itself (RPC/TLS/boot-mode pools, callback stacks, legacy pools); only
 // constants, checked against the DLL slot hole below.
@@ -97,12 +101,49 @@ namespace godhand
         {
             FunctionBinding binding;
             GuestFunction original = nullptr;
+            GuestFunction behind = nullptr; // replaceBehindObservers: runs in original's place, after observers
             std::vector<EntryObserver> observers;
-            std::shared_ptr<const std::vector<EntryObserver>> snapshot;
+            bool under = false; // keepUnderHooks: trampoline stays under every later replace()
         };
 
         std::mutex g_mutex;
         std::unordered_map<uint32_t, Hook> g_hooks;
+
+        // Lock-free reader snapshot: rebuilt under g_mutex whenever observers/behind change and published via one
+        // atomic release store so calls cost an atomic load + binary search instead of locking g_mutex.
+        struct ObservedEntry
+        {
+            uint32_t address = 0;
+            GuestFunction original = nullptr;
+            std::vector<EntryObserver> observers;
+        };
+        using ObservedTable = std::vector<ObservedEntry>;
+        std::atomic<const ObservedTable *> g_observed{nullptr};
+        std::vector<std::unique_ptr<const ObservedTable>> g_retiredTables; // protected by g_mutex
+
+        void publishObservedTable()
+        {
+            auto table = std::make_unique<ObservedTable>();
+            for (const auto &[address, hook] : g_hooks)
+            {
+                if (!hook.observers.empty() || hook.under)
+                    table->push_back(ObservedEntry{address, hook.behind ? hook.behind : hook.original, hook.observers});
+            }
+            std::sort(table->begin(), table->end(),
+                      [](const ObservedEntry &a, const ObservedEntry &b) { return a.address < b.address; });
+            g_observed.store(table.get(), std::memory_order_release);
+            g_retiredTables.push_back(std::move(table));
+        }
+
+        const ObservedEntry *findObserved(uint32_t address)
+        {
+            const ObservedTable *table = g_observed.load(std::memory_order_acquire);
+            if (!table)
+                return nullptr;
+            const auto it = std::lower_bound(table->begin(), table->end(), address,
+                                             [](const ObservedEntry &entry, uint32_t value) { return entry.address < value; });
+            return (it != table->end() && it->address == address) ? &*it : nullptr;
+        }
 
         const char *statusName(ReplacementStatus status)
         {
@@ -126,7 +167,9 @@ namespace godhand
     void setStreamVolumes(float bgm, float voice)
     {
         s_musicGain.store(gainOf(bgm), std::memory_order_relaxed);
-        s_voicesGain.store(gainOf(voice), std::memory_order_relaxed);
+        const float voiceGain = gainOf(voice);
+        s_voicesGain.store(voiceGain, std::memory_order_relaxed);
+        kamite::audio::setVoicesGain(voiceGain);
         s_streamVolumesDirty.store(true, std::memory_order_release);
     }
 
@@ -232,8 +275,14 @@ namespace godhand
                 return false;
             }
         }
+        else if (it->second.behind && it->second.observers.empty() && !it->second.under)
+        {
+            // A function replaced behind its observers before it had any: place trampoline in front of it now.
+            if (!m_runtime->replaceFunction(address, &FunctionHooks::observedTrampoline))
+                return false;
+        }
         it->second.observers.push_back(std::move(observer));
-        it->second.snapshot = std::make_shared<const std::vector<EntryObserver>>(it->second.observers);
+        publishObservedTable();
         return true;
     }
 
@@ -251,35 +300,93 @@ namespace godhand
         return m_runtime->replaceFunction(address, implementation);
     }
 
+    GuestFunction FunctionHooks::replaceBehindObservers(uint32_t address, std::string name, GuestFunction implementation,
+                                                        ReplacementStatus status, std::string reason)
+    {
+        if (!m_runtime || !m_runtime->hasFunction(address))
+            return nullptr;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_hooks.find(address);
+        if (it == g_hooks.end())
+        {
+            Hook hook;
+            hook.original = m_runtime->lookupFunction(address);
+            it = g_hooks.emplace(address, std::move(hook)).first;
+        }
+        Hook &hook = it->second;
+        GuestFunction fallback = nullptr;
+        if (!hook.observers.empty() || hook.under)
+        {
+            fallback = hook.behind ? hook.behind : hook.original;
+            hook.behind = implementation;
+            publishObservedTable();
+            reason += " (behind its entry observers)";
+        }
+        else
+        {
+            fallback = m_runtime->lookupFunction(address);
+            hook.behind = implementation;
+            if (!m_runtime->replaceFunction(address, implementation))
+            {
+                hook.behind = nullptr;
+                return nullptr;
+            }
+        }
+        hook.binding = FunctionBinding{address, std::move(name), status, std::move(reason)};
+        return fallback;
+    }
+
+    bool FunctionHooks::keepUnderHooks(uint32_t address, std::string name, GuestFunction entry)
+    {
+        if (!m_runtime || !m_runtime->hasFunction(address))
+            return false;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_hooks.count(address))
+        {
+            GH_ERROR(Hook, "0x" << std::hex << address << " (" << name << "): hooked already, cannot keep under hooks");
+            return false;
+        }
+        Hook hook;
+        hook.original = m_runtime->lookupFunction(address);
+        hook.under = true;
+        hook.binding = FunctionBinding{address, name, ReplacementStatus::Observed, "observers and natives under hooks"};
+        g_hooks.emplace(address, std::move(hook));
+        if (!m_runtime->replaceFunction(address, entry))
+        {
+            g_hooks.erase(address);
+            return false;
+        }
+        publishObservedTable();
+        return true;
+    }
+
+    void FunctionHooks::runUnder(uint32_t address, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = address;
+        observedTrampoline(rdram, ctx, runtime);
+    }
+
+    void FunctionHooks::runEntryObservers(uint32_t address, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (const ObservedEntry *entry = findObserved(address))
+            for (const EntryObserver &observer : entry->observers)
+                observer(rdram, ctx, runtime);
+    }
+
     void FunctionHooks::observedTrampoline(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         // The dispatcher stores the called address in ctx->pc before invoking the slot.
         const uint32_t address = ctx->pc;
-        GuestFunction original = nullptr;
-        std::vector<EntryObserver> observers;
-        std::shared_ptr<const std::vector<EntryObserver>> snapshot;
-        static const bool fast = [] {
-            const char *setting = std::getenv("GODHAND_FAST_OBSERVERS");
-            return !setting || std::string_view(setting) != "0";
-        }();
+        const ObservedEntry *entry = findObserved(address);
+        if (!entry)
         {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            const auto it = g_hooks.find(address);
-            if (it == g_hooks.end())
-            {
-                GH_ERROR(Hook, "trampoline entered with unknown pc 0x" << std::hex << address);
-                runtime->requestStop();
-                return;
-            }
-            original = it->second.original;
-            if (fast)
-                snapshot = it->second.snapshot;
-            else
-                observers = it->second.observers;
+            GH_ERROR(Hook, "trampoline entered with unknown pc 0x" << std::hex << address);
+            runtime->requestStop();
+            return;
         }
-        for (const auto &observer : snapshot ? *snapshot : observers)
+        for (const EntryObserver &observer : entry->observers)
             observer(rdram, ctx, runtime);
-        original(rdram, ctx, runtime);
+        entry->original(rdram, ctx, runtime);
     }
 
     void FunctionHooks::logBindings() const
@@ -1144,6 +1251,101 @@ namespace ps2x::iop
 namespace godhand
 {
     static std::atomic<bool> g_ultraPotatoMode{false};
+    static std::atomic<int> g_smokeFilterMode{0};
+    static std::atomic<bool> g_characterDetailEnabled{true};
+    static std::atomic<uint64_t> g_esp07FrameSeq{0u};
+    static uint64_t g_esp07LastFrame = ~uint64_t(0);
+
+    static constexpr bool isSmokeCandidateClass(uint8_t espId) noexcept
+    {
+        switch (espId)
+        {
+        case 0u: case 1u: case 2u: case 9u:
+        case 21u: case 26u: case 29u: case 33u:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static constexpr bool isCoreSmokeTexture(uint8_t texId) noexcept
+    {
+        switch (texId)
+        {
+        case 0u: case 1u: case 2u: case 5u:
+        case 7u: case 52u: case 132u:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static inline bool shouldSkipEspSlot(int mode, const uint8_t *rdram, uint32_t slot, uint32_t &particleCount) noexcept
+    {
+        if (mode <= 0)
+            return false;
+        const uint32_t work = 0x0061B7C0u + (slot << 10); // espWork[slot], 1024-byte stride
+        if (work + 0x250u > PS2_RAM_SIZE)
+            return false;
+        const uint8_t espId = rdram[work + 0x102u];
+        if (espId == 18u) // esp18 framebuffer-sampling heat-haze distortion
+            return true;
+        if (!isSmokeCandidateClass(espId))
+            return false;
+        ++particleCount;
+        const uint8_t blendId = rdram[work + 0x247u];
+        uint32_t est = 0u;
+        std::memcpy(&est, rdram + work + 0x110u, sizeof(est));
+        const bool hasEst = (est >= 0x00100000u && est + 0x290u <= PS2_RAM_SIZE);
+        int16_t texType = -1;
+        uint8_t texId = 255u;
+        if (hasEst)
+        {
+            std::memcpy(&texType, rdram + est + 0x28Cu, sizeof(texType));
+            texId = rdram[est + 0x12Eu];
+        }
+        if (hasEst && texType == 0 && blendId == 1u && isCoreSmokeTexture(texId) && particleCount > 32u)
+        {
+            return (mode >= 2) ? ((slot & 3u) != 0u) : ((slot & 1u) != 0u);
+        }
+        if (hasEst && texType == 0 && (blendId == 0u || blendId == 7u) && isCoreSmokeTexture(texId))
+        {
+            return (mode >= 2) ? true : ((slot & 1u) != 0u);
+        }
+        const uint32_t limit = (mode >= 2) ? 32u : 64u;
+        return (particleCount > limit && (slot & 1u) != 0u);
+    }
+
+    static inline void applyNoLodGuard(const uint8_t *rdram, R5900Context *ctx) noexcept
+    {
+        if (!rdram || !ctx || !g_characterDetailEnabled.load(std::memory_order_relaxed))
+            return;
+        if (GPR_U32(ctx, 6) == 0u)
+            return;
+        const uint32_t model = GPR_U32(ctx, 4);
+        constexpr uint32_t kRamMin = 0x00100000u;
+        if (model < kRamMin || model > PS2_RAM_SIZE - 0x260u || (model & 3u) != 0u)
+            return;
+        constexpr uint32_t kMeshFar = 0x01000000u;
+        uint32_t node = 0u;
+        std::memcpy(&node, rdram + model + 0x25Cu, sizeof(node));
+        for (uint32_t n = 0u; n < 256u && node >= kRamMin && node <= PS2_RAM_SIZE - 0x418u && (node & 3u) == 0u; ++n)
+        {
+            uint32_t info = 0u;
+            std::memcpy(&info, rdram + node + 0x414u, sizeof(info));
+            if (info >= kRamMin && info <= PS2_RAM_SIZE - 0x38u && (info & 3u) == 0u)
+            {
+                uint32_t flags = 0u;
+                std::memcpy(&flags, rdram + info + 0x34u, sizeof(flags));
+                if ((flags & kMeshFar) == 0u)
+                {
+                    SET_GPR_U64(ctx, 6, 0ull);
+                    return;
+                }
+            }
+            std::memcpy(&node, rdram + node + 0x404u, sizeof(node));
+        }
+    }
 
     void setUltraPotatoMode(bool enabled)
     {
@@ -1156,6 +1358,28 @@ namespace godhand
     bool isUltraPotatoMode()
     {
         return g_ultraPotatoMode.load(std::memory_order_acquire);
+    }
+
+    void setSmokeFilterMode(int mode)
+    {
+        if (mode < 0) mode = 0;
+        if (mode > 2) mode = 2;
+        g_smokeFilterMode.store(mode, std::memory_order_release);
+    }
+
+    int getSmokeFilterMode()
+    {
+        return g_smokeFilterMode.load(std::memory_order_acquire);
+    }
+
+    void setCharacterDetailEnabled(bool enabled)
+    {
+        g_characterDetailEnabled.store(enabled, std::memory_order_release);
+    }
+
+    bool isCharacterDetailEnabled()
+    {
+        return g_characterDetailEnabled.load(std::memory_order_acquire);
     }
 
     // God Hand's flip copy at internal resolution (see function_hooks.h). Each frame func_0030B870 builds the PATH3
@@ -1222,9 +1446,11 @@ namespace godhand
                 "game_frame_counter_fast",
                 [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
                     godhand_perf_record_game_frame();
+                    g_esp07FrameSeq.fetch_add(1u, std::memory_order_relaxed);
                     godhand::notifyFrameHeartbeat();
+                    ps2x::asyncvif::notifyGameFrame();
                     static uint32_t s_affinityReassertCounter = 0;
-                    if (++s_affinityReassertCounter >= 300) {
+                    if (++s_affinityReassertCounter >= 120) {
                         s_affinityReassertCounter = 0;
                         godhand_reassert_thread_affinities();
                     }
@@ -1511,5 +1737,172 @@ namespace godhand
                 ReplacementStatus::Native,
                 "Save menu empty string freeze guard (Kamite Oct 27)");
         }
+
+        // Phase 2/3 Quality + Heavy-Scene FPS Hooks (DTX_Destroy and cDvd_CheckWait removed:
+        // DTX_Destroy conflicts with active IOP audio IRX teardown after the Clover intro).
+        // 1. Cloth::AddWind (0x002AE218): guards against null/dangling/corrupted Cloth* infinite loop (0 FPS freeze).
+        constexpr uint32_t kClothAddWind = 0x002AE218u;
+        if (runtime.hasFunction(kClothAddWind))
+        {
+            static GuestFunction s_origClothAddWind = runtime.lookupFunction(kClothAddWind);
+            FunctionHooks::instance().replace(
+                kClothAddWind,
+                "Cloth_AddWind_safe_guard",
+                [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
+                    const uint32_t cloth = ctx ? GPR_U32(ctx, 4) : 0u;
+                    constexpr uint32_t kRamMin = 0x00100000u;
+                    bool ok = rdram && cloth >= kRamMin && cloth <= PS2_RAM_SIZE - 20u && (cloth & 3u) == 0u;
+                    if (ok)
+                    {
+                        int32_t w = 0, h = 0;
+                        uint32_t verts = 0u;
+                        std::memcpy(&w, rdram + cloth, 4);
+                        std::memcpy(&h, rdram + cloth + 4u, 4);
+                        std::memcpy(&verts, rdram + cloth + 16u, 4);
+                        const bool dimsOk = (w >= 0 && h >= 0 && w <= 128 && h <= 128);
+                        const uint64_t need = dimsOk
+                            ? (static_cast<uint64_t>(w) + 1ull) * (static_cast<uint64_t>(h) + 1ull) * 80ull
+                            : UINT64_MAX;
+                        ok = dimsOk && verts >= kRamMin && verts < PS2_RAM_SIZE && (verts & 3u) == 0u &&
+                             need <= static_cast<uint64_t>(PS2_RAM_SIZE - verts);
+                    }
+                    if (!ok)
+                    {
+                        if (godhand::deepprof::active())
+                            godhand::deepprof::recordAnomaly(godhand::deepprof::kSevWarn, godhand::deepprof::kAnomBadClothPtr,
+                                                             cloth, 1u, "Cloth_AddWind blocked corrupted/null pointer");
+                        if (ctx)
+                            ctx->pc = GPR_U32(ctx, 31);
+                        return;
+                    }
+                    if (s_origClothAddWind)
+                        s_origClothAddWind(rdram, ctx, rt);
+                },
+                ReplacementStatus::Native,
+                "Guards Cloth::AddWind against null/corrupted Cloth* infinite loop");
+        }
+
+        // 2. Character Detail / No-LOD (cModel_Tag_set_scr 0x0014AAB8 & cModel_Tag_set_rate 0x0014AC90):
+        //    keeps full-detail meshes for models with near LODs while leaving far-only models intact.
+        constexpr uint32_t kModelTagSetScr = 0x0014AAB8u;
+        if (runtime.hasFunction(kModelTagSetScr))
+        {
+            static GuestFunction s_origTagSetScr = runtime.lookupFunction(kModelTagSetScr);
+            FunctionHooks::instance().replace(
+                kModelTagSetScr,
+                "cModel_Tag_set_scr_no_lod",
+                [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
+                    applyNoLodGuard(rdram, ctx);
+                    if (s_origTagSetScr)
+                        s_origTagSetScr(rdram, ctx, rt);
+                },
+                ReplacementStatus::Native,
+                "Character Detail No-LOD guard (keeps near meshes sharp)");
+        }
+
+        constexpr uint32_t kModelTagSetRate = 0x0014AC90u;
+        if (runtime.hasFunction(kModelTagSetRate))
+        {
+            static GuestFunction s_origTagSetRate = runtime.lookupFunction(kModelTagSetRate);
+            FunctionHooks::instance().replace(
+                kModelTagSetRate,
+                "cModel_Tag_set_rate_no_lod",
+                [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
+                    applyNoLodGuard(rdram, ctx);
+                    if (s_origTagSetRate)
+                        s_origTagSetRate(rdram, ctx, rt);
+                },
+                ReplacementStatus::Native,
+                "Character Detail No-LOD guard (keeps near meshes sharp)");
+        }
+
+        // 5. esp07 Radial Zoom-Blur Deduplication (func_002E9D48):
+        //    allows at most 1 esp07 per frame so Demon Spawn EST[58] doesn't stack 4 full-screen blurs
+        //    (eliminates whiteout overexposure and cuts 0x0E00<->0x3C00 render-pass switches by up to 4x).
+        constexpr uint32_t kEsp07Draw = 0x002E9D48u;
+        if (runtime.hasFunction(kEsp07Draw))
+        {
+            static GuestFunction s_origEsp07Draw = runtime.lookupFunction(kEsp07Draw);
+            FunctionHooks::instance().replace(
+                kEsp07Draw,
+                "func_002E9D48_esp07_dedup",
+                [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
+                    const uint64_t frame = g_esp07FrameSeq.load(std::memory_order_relaxed);
+                    if (frame == g_esp07LastFrame)
+                    {
+                        if (godhand::deepprof::active())
+                            godhand::deepprof::recordEspFilterFrame(1u, 0u);
+                        if (ctx)
+                            ctx->pc = GPR_U32(ctx, 31);
+                        return;
+                    }
+                    g_esp07LastFrame = frame;
+                    if (s_origEsp07Draw)
+                        s_origEsp07Draw(rdram, ctx, rt);
+                },
+                ReplacementStatus::Native,
+                "Deduplicates overlapping esp07 radial zoom-blurs per frame");
+        }
+
+        // 6. Smoke, Dust & Heat-Haze ESP Filter (TransEsp 0x002FB310):
+        //    temporarily masks filtered slots in 0x0071B7C0 without touching vtables or generated code.
+        constexpr uint32_t kTransEsp = 0x002FB310u;
+        if (runtime.hasFunction(kTransEsp))
+        {
+            static GuestFunction s_origTransEsp = runtime.lookupFunction(kTransEsp);
+            FunctionHooks::instance().replace(
+                kTransEsp,
+                "TransEsp_smoke_filter",
+                [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
+                    const int mode = g_smokeFilterMode.load(std::memory_order_relaxed);
+                    if (mode <= 0 || !rdram)
+                    {
+                        if (s_origTransEsp)
+                            s_origTransEsp(rdram, ctx, rt);
+                        return;
+                    }
+                    constexpr uint32_t kActiveMaskAddr = 0x0071B7C0u;
+                    constexpr uint32_t kSkipMask1Addr = 0x0071B840u;
+                    constexpr uint32_t kSkipMask2Addr = 0x0071B8C0u;
+                    uint32_t savedMask[32]{};
+                    uint32_t workMask[32]{};
+                    uint32_t skip1[32]{};
+                    uint32_t skip2[32]{};
+                    std::memcpy(savedMask, rdram + kActiveMaskAddr, sizeof(savedMask));
+                    std::memcpy(workMask, savedMask, sizeof(workMask));
+                    std::memcpy(skip1, rdram + kSkipMask1Addr, sizeof(skip1));
+                    std::memcpy(skip2, rdram + kSkipMask2Addr, sizeof(skip2));
+                    uint32_t particleCount = 0u;
+                    bool modified = false;
+                    for (uint32_t wordIdx = 0u; wordIdx < 32u; ++wordIdx)
+                    {
+                        uint32_t bits = savedMask[wordIdx] & ~(skip1[wordIdx] | skip2[wordIdx]);
+                        while (bits != 0u)
+                        {
+                            const uint32_t lz = static_cast<uint32_t>(__builtin_clz(bits));
+                            const uint32_t bit = 0x80000000u >> lz;
+                            bits &= ~bit;
+                            const uint32_t slot = wordIdx * 32u + lz;
+                            if (shouldSkipEspSlot(mode, rdram, slot, particleCount))
+                            {
+                                workMask[wordIdx] &= ~bit;
+                                modified = true;
+                                if (godhand::deepprof::active())
+                                    godhand::deepprof::recordEspFilterFrame(0u, 1u);
+                            }
+                        }
+                    }
+                    if (modified)
+                        std::memcpy(rdram + kActiveMaskAddr, workMask, sizeof(workMask));
+                    if (s_origTransEsp)
+                        s_origTransEsp(rdram, ctx, rt);
+                    if (modified)
+                        std::memcpy(rdram + kActiveMaskAddr, savedMask, sizeof(savedMask));
+                },
+                ReplacementStatus::Native,
+                "Smoke, dust & esp18 distortion filter via active bitmask");
+        }
+
+        AzelCharacterManager::instance().attachHooks(runtime);
     }
 }

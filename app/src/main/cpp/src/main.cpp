@@ -6,6 +6,7 @@
 // SNR2 DLL load logger.
 
 #include "runtime/ee_scheduler.h"
+#include "runtime/deep_profiler.h"
 #include "runtime/ps2_async_vif.h"
 #include "runtime/ps2_display_options.h"
 #include "runtime/ps2_input_options.h"
@@ -24,6 +25,10 @@
 #include "godhand/hang_dump.h"
 #include "godhand/freeze_watchdog.h"
 #include "godhand/hle_bindings.h"
+#include "kamite/audio/spu2.h"
+#include "kamite/native/native.h"
+#include "kamite/render/vu1_programs.h"
+#include "kamite/sio/controllers.h"
 #include "godhand/host_window.h"
 #include "godhand/log.h"
 #include "godhand/movie_watchdog.h"
@@ -708,6 +713,8 @@ int main(int argc, char *argv[])
 #endif
         ps2_host_display::setStartMaximized(!headless && envFlag("GODHAND_START_MAXIMIZED", false));
         ps2_host_display::setStartFullscreen(!headless && envFlag("GODHAND_START_FULLSCREEN", false));
+        kamite::audio::installSpu2();
+        kamite::sio::installControllers();
         if (!runtime.initialize(godhand::kGameTitle))
         {
             GH_ERROR(Boot, "runtime initialization failed");
@@ -732,6 +739,7 @@ int main(int argc, char *argv[])
                                                   << "; RAM dump on missing: "
                                                   << (std::getenv("PS2X_DUMP_RAM_ON_MISSING") ? std::getenv("PS2X_DUMP_RAM_ON_MISSING") : "(off)"));
         godhand::FunctionHooks::instance().attach(runtime);
+        kamite::native::reserveUnderHooks(runtime);
         godhand::FunctionHooks::instance().observeEntry(runtime.cpu().pc, "boot_entry", [](uint8_t *, R5900Context *, PS2Runtime *) {
             applyEeFloatingPointMode(); // on the game thread
             GH_INFO(Ee, "EE FPU host mode: round toward zero, denormals flushed");
@@ -739,6 +747,7 @@ int main(int argc, char *argv[])
         godhand::installHleBindings(runtime); // port_prep/hle-bindings owns the God Hand table
 #if GODHAND_HAS_VU1_PROGRAMS
         registerGeneratedVu1Programs();
+        kamite::render::registerNativeVu1Programs();
 #endif
         godhand::installDllLoadLogger(runtime); // observe only: [DLL] lines + GODHAND_DLL_LOG CSV
         godhand::installHiresFlipCopy(runtime); // PS2X_GS_SCALE > 1 only: flip copy without the flicker filter
@@ -748,6 +757,8 @@ int main(int argc, char *argv[])
         // F3 overlay), as Urban did on 0x128dc0. The address is not known yet.
         godhand::hangdump::setRuntime(&runtime);
         godhand::startFreezeAndPerfWatchdog(&runtime);
+        kamite::native::installFromEnvironment(runtime);
+    godhand_deep_prof_register_table();
         godhand::calltrace::installFromEnvironment(runtime);
         godhand::FunctionHooks::instance().logBindings();
         godhand::callprofile::installFromEnvironment(runtime); // last: wraps whatever the slots hold now
@@ -786,6 +797,7 @@ int main(int argc, char *argv[])
 #if defined(__ANDROID__)
 #include <android/native_window.h>
 #include <android/log.h>
+#include <sys/resource.h>
 #include "godhand_patches_mobile.h"
 #include "snr2_unified_registry.h"
 
@@ -854,7 +866,7 @@ void bootAndroidRuntime(ANativeWindow* win, int width, int height, int rendererI
         scale = std::min(scale, 0.75f);
     }
     setEnv("PS2X_GS_SCALE", std::to_string(scale));
-    setEnv("GODHAND_TARGET_FPS_IDX", "2"); // Lock 30 FPS Console Pacing (2 VBlanks/flip = 60 Hz display present)
+    setEnv("GODHAND_TARGET_FPS_IDX", (fpsIdx == 1) ? "1" : "0"); // 0 = 30 FPS console target, 1 = 60 FPS mode
     float screenAspect = 16.0f / 9.0f;
     if (width > 0 && height > 0) {
         screenAspect = static_cast<float>(width) / static_cast<float>(height);
@@ -909,6 +921,26 @@ void bootAndroidRuntime(ANativeWindow* win, int width, int height, int rendererI
     fs::path bootElf = cacheDir / "SLUS_215.03";
     __android_log_print(ANDROID_LOG_INFO, "GodHandRecomp", "Target cacheDir: %s, bootElf: %s", cacheDir.string().c_str(), bootElf.string().c_str());
 
+    // Background low-priority page-cache prefetch of GODHAND.AFS so synchronous CRI/disc reads on EEThread
+    // avoid stalling both gameplay and audio on cold flash storage reads.
+    const fs::path afsPath = cacheDir / "GODHAND.AFS";
+    std::error_code afsEc;
+    if (envFlag("GODHAND_AFS_PREFETCH", true) && fs::exists(afsPath, afsEc)) {
+        std::thread([afsPath]() {
+            setpriority(PRIO_PROCESS, 0, 19);
+            std::ifstream file(afsPath, std::ios::binary);
+            if (!file) return;
+            std::vector<char> chunk(2u << 20u);
+            uint64_t total = 0;
+            while (file) {
+                file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                total += static_cast<uint64_t>(file.gcount());
+            }
+            __android_log_print(ANDROID_LOG_INFO, "GodHandRecomp", "AFS page-cache prefetch complete (%llu MB)",
+                                static_cast<unsigned long long>(total >> 20));
+        }).detach();
+    }
+
     // Auto-unpack MODULES/IRX.IMS if present and IRX modules are missing
     fs::path imsPath = cacheDir / "MODULES" / "IRX.IMS";
     fs::path sdrdrvPath = cacheDir / "MODULES" / "SDRDRV.IRX";
@@ -953,6 +985,8 @@ void bootAndroidRuntime(ANativeWindow* win, int width, int height, int rendererI
     PS2Runtime runtime;
     GSPcsx2Backend::AttachHostWindow(static_cast<void*>(win));
     ps2_host_display::setStartFullscreen(true);
+    kamite::audio::installSpu2();
+    kamite::sio::installControllers();
 
     __android_log_print(ANDROID_LOG_INFO, "GodHandRecomp", "Attached host window, initializing runtime...");
     if (!runtime.initialize(godhand::kGameTitle)) {
@@ -972,6 +1006,7 @@ void bootAndroidRuntime(ANativeWindow* win, int width, int height, int rendererI
 
     godhand::mobile::setFpsMode(fpsIdx);
     godhand::FunctionHooks::instance().attach(runtime);
+    kamite::native::reserveUnderHooks(runtime);
     godhand::FunctionHooks::instance().observeEntry(runtime.cpu().pc, "boot_entry", [](uint8_t *, R5900Context *, PS2Runtime *) {
         applyEeFloatingPointMode();
     });
@@ -980,7 +1015,8 @@ void bootAndroidRuntime(ANativeWindow* win, int width, int height, int rendererI
     godhand::initModuleRegistry();
 #if GODHAND_HAS_VU1_PROGRAMS
     registerGeneratedVu1Programs();
-    __android_log_print(ANDROID_LOG_INFO, "GodHandRecomp", "registerGeneratedVu1Programs: AOT VU1 microprograms registered successfully!");
+    kamite::render::registerNativeVu1Programs();
+    __android_log_print(ANDROID_LOG_INFO, "GodHandRecomp", "registerGeneratedVu1Programs: AOT + native VU1 microprograms registered!");
 #endif
     godhand::installDllLoadLogger(runtime);
     godhand::installMovieWatchdog(runtime);
@@ -988,6 +1024,8 @@ void bootAndroidRuntime(ANativeWindow* win, int width, int height, int rendererI
     godhand::installGameFrameCounter(runtime);
 
     godhand::mobile::applyPatches(runtime.memory().getRDRAM(), fpsIdx, aspectIdx, static_cast<float>(scale));
+    kamite::native::installFromEnvironment(runtime);
+    godhand_deep_prof_register_table();
 
     godhand_set_thread_affinity_and_priority("HostPump", 0, 1, 0);
     godhand::startFreezeAndPerfWatchdog(&runtime);

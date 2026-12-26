@@ -1,8 +1,12 @@
 #include "runtime/gs/gs_pcsx2_backend.h"
+#include "runtime/ps2_native_screen.h"
 #include "runtime/gs/gs_aspect.h"
+#include "runtime/gs/gs_frame_list.h"
 #include "runtime/performance_profiler.h"
+#include "runtime/deep_profiler.h"
 
 #include <cinttypes>
+#include <cstddef>
 #include <condition_variable>
 #include <ctime>
 #include <mutex>
@@ -50,6 +54,24 @@ namespace
     void(*g_updateWindow)(void *, uint32_t, uint32_t) = nullptr;
     void(*g_setFrameskip)(int32_t) = nullptr;
     void(*g_setUltraPotato)(int32_t) = nullptr;
+    void(*g_flushShaderCache)(int) = nullptr;
+    void(*g_setOption)(const char *, const char *) = nullptr;
+    void(*g_nativeDraw)(const Pcsx2GsNativeDraw *) = nullptr;
+    void(*g_nativeDrawEnd)() = nullptr;
+    uint32_t(*g_nativeReport)(char *, uint32_t) = nullptr;
+    uint32_t(*g_nativeOn)() = nullptr;
+    std::atomic<bool> g_nativeOnNow{false};
+    uint32_t(*g_nativeEvidence)(const char *) = nullptr;
+    uint32_t(*g_nativePictures)(const char *) = nullptr;
+    void(*g_profSetEnabled)(int32_t, uint32_t) = nullptr;
+    void(*g_profReset)() = nullptr;
+    uint32_t(*g_profSnapshot)(char *, uint32_t) = nullptr;
+    void(*g_profFrameDelta)(float *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, float *) = nullptr;
+    std::atomic<bool> g_pendingShaderFlush{false};
+    std::atomic<bool> g_pendingShaderFlushWait{false};
+    std::mutex g_shaderFlushMutex;
+    std::condition_variable g_shaderFlushCv;
+    uint64_t g_shaderFlushDoneSeq = 0u;
     std::atomic<int32_t> g_ultraPotatoMode{0};
     const std::chrono::steady_clock::time_point g_processStart = std::chrono::steady_clock::now();
     HWND g_parent = nullptr;
@@ -60,6 +82,7 @@ namespace
     std::atomic<void*> g_currentWindow{nullptr};
     std::atomic<bool> g_windowChanged{false};
     std::atomic<bool> g_surfaceValid{true};
+    std::atomic<bool> g_perfResetAfterPause{false};
 #if defined(__ANDROID__)
     std::mutex g_windowMutex;
     ANativeWindow* g_heldHostWindow = nullptr;
@@ -86,6 +109,8 @@ namespace
     std::atomic<uint64_t> g_perfGameFrames{0};
     std::atomic<uint64_t> g_perfRawGifNs{0u};
     std::atomic<float> g_perfLastRawGifMs{0.0f};
+    std::atomic<uint64_t> g_perfNativeDrawNs{0u};
+    std::atomic<float> g_perfLastNativeDrawMs{0.0f};
 
     std::atomic<float> g_statScreenFps{60.0f};
     std::atomic<float> g_statAvgFrametimeMs{16.67f};
@@ -100,6 +125,60 @@ namespace
     float g_perfWindowWorstMs = 0.0f;
 
 extern "C" const char* godhand_get_explicit_cache_dir();
+
+namespace {
+    std::string getSpikeLogFilePath() {
+        const char* cacheDir = godhand_get_explicit_cache_dir();
+        if (!cacheDir || !cacheDir[0]) return {};
+        std::filesystem::path dir = std::filesystem::path(cacheDir) / "logs";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return (dir / "session_spikes.log").string();
+    }
+
+    void appendSpikeLineToDisk(const char* entry) {
+        if (!entry || !entry[0]) return;
+        const std::string path = getSpikeLogFilePath();
+        if (path.empty()) return;
+
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(path, ec);
+#if defined(GODHAND_PGO_GEN)
+        constexpr size_t kDiskLogMaxBytes = 262144u;
+        constexpr size_t kDiskLogKeepBytes = 196608u;
+#else
+        constexpr size_t kDiskLogMaxBytes = 65536u;
+        constexpr size_t kDiskLogKeepBytes = 49152u;
+#endif
+        if (!ec && sz > kDiskLogMaxBytes) {
+            std::FILE* rf = std::fopen(path.c_str(), "rb");
+            if (rf) {
+                if (std::fseek(rf, static_cast<long>(sz - kDiskLogKeepBytes), SEEK_SET) == 0) {
+                    std::string tail(kDiskLogKeepBytes, '\0');
+                    const size_t n = std::fread(&tail[0], 1, tail.size(), rf);
+                    tail.resize(n);
+                    std::fclose(rf);
+                    const size_t nl = tail.find('\n');
+                    if (nl != std::string::npos) {
+                        tail.erase(0, nl + 1);
+                    }
+                    std::FILE* wf = std::fopen(path.c_str(), "wb");
+                    if (wf) {
+                        std::fwrite(tail.data(), 1, tail.size(), wf);
+                        std::fclose(wf);
+                    }
+                } else {
+                    std::fclose(rf);
+                }
+            }
+        }
+
+        if (std::FILE* fp = std::fopen(path.c_str(), "ab")) {
+            std::fputs(entry, fp);
+            std::fclose(fp);
+        }
+    }
+}
 
     std::filesystem::path exeDirectory()
     {
@@ -303,6 +382,14 @@ bool GSPcsx2Backend::Requested()
         g_setFrameskip = pcsx2gs_set_frameskip;
         g_setUltraPotato = pcsx2gs_set_ultra_potato;
         g_updateWindow = pcsx2gs_update_window;
+        g_flushShaderCache = pcsx2gs_flush_shader_cache;
+        g_setOption = pcsx2gs_set_option;
+        g_nativeDraw = pcsx2gs_native_draw;
+        g_nativeDrawEnd = pcsx2gs_native_draw_end;
+        g_nativeReport = pcsx2gs_native_report;
+        g_nativeOn = pcsx2gs_native_on;
+        g_nativeEvidence = pcsx2gs_native_evidence;
+        g_nativePictures = pcsx2gs_native_pictures;
         if (!g_api)
         {
             void *module = dlopen("libpcsx2gs.so", RTLD_NOW | RTLD_GLOBAL);
@@ -323,7 +410,52 @@ bool GSPcsx2Backend::Requested()
                 const auto setUltraPotato = reinterpret_cast<void(*)(int32_t)>(dlsym(module, "pcsx2gs_set_ultra_potato"));
                 if (setUltraPotato)
                     g_setUltraPotato = setUltraPotato;
+                const auto flushCache = reinterpret_cast<void(*)(int)>(dlsym(module, "pcsx2gs_flush_shader_cache"));
+                if (flushCache)
+                    g_flushShaderCache = flushCache;
+                if (const auto setOption = reinterpret_cast<void(*)(const char *, const char *)>(dlsym(module, "pcsx2gs_set_option")))
+                    g_setOption = setOption;
+                if (const auto nativeDraw = reinterpret_cast<void(*)(const Pcsx2GsNativeDraw *)>(dlsym(module, "pcsx2gs_native_draw")))
+                    g_nativeDraw = nativeDraw;
+                if (const auto nativeDrawEnd = reinterpret_cast<void(*)()>(dlsym(module, "pcsx2gs_native_draw_end")))
+                    g_nativeDrawEnd = nativeDrawEnd;
+                if (const auto nativeReport = reinterpret_cast<uint32_t(*)(char *, uint32_t)>(dlsym(module, "pcsx2gs_native_report")))
+                    g_nativeReport = nativeReport;
+                if (const auto nativeOn = reinterpret_cast<uint32_t(*)()>(dlsym(module, "pcsx2gs_native_on")))
+                    g_nativeOn = nativeOn;
+                if (const auto nativeEvidence = reinterpret_cast<uint32_t(*)(const char *)>(dlsym(module, "pcsx2gs_native_evidence")))
+                    g_nativeEvidence = nativeEvidence;
+                if (const auto nativePictures = reinterpret_cast<uint32_t(*)(const char *)>(dlsym(module, "pcsx2gs_native_pictures")))
+                    g_nativePictures = nativePictures;
             }
+        }
+        // Always bind Deep Profiler exports (libpcsx2gs is linked directly on Android, so !g_api is skipped).
+        {
+            void *symMod = dlopen("libpcsx2gs.so", RTLD_NOLOAD | RTLD_LAZY);
+            if (!symMod)
+                symMod = RTLD_DEFAULT;
+            if (!g_profSetEnabled)
+                g_profSetEnabled = reinterpret_cast<void(*)(int32_t, uint32_t)>(dlsym(symMod, "pcsx2gs_profiler_set_enabled"));
+            if (!g_profReset)
+                g_profReset = reinterpret_cast<void(*)()>(dlsym(symMod, "pcsx2gs_profiler_reset"));
+            if (!g_profSnapshot)
+                g_profSnapshot = reinterpret_cast<uint32_t(*)(char *, uint32_t)>(dlsym(symMod, "pcsx2gs_profiler_snapshot"));
+            if (!g_profFrameDelta)
+                g_profFrameDelta = reinterpret_cast<void(*)(float *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, float *)>(dlsym(symMod, "pcsx2gs_profiler_frame_delta"));
+            if (!g_profSnapshot)
+                g_profSnapshot = reinterpret_cast<uint32_t(*)(char *, uint32_t)>(dlsym(RTLD_DEFAULT, "pcsx2gs_profiler_snapshot"));
+            if (!g_profSetEnabled)
+                g_profSetEnabled = reinterpret_cast<void(*)(int32_t, uint32_t)>(dlsym(RTLD_DEFAULT, "pcsx2gs_profiler_set_enabled"));
+            if (!g_profReset)
+                g_profReset = reinterpret_cast<void(*)()>(dlsym(RTLD_DEFAULT, "pcsx2gs_profiler_reset"));
+            if (!g_profFrameDelta)
+                g_profFrameDelta = reinterpret_cast<void(*)(float *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, float *)>(dlsym(RTLD_DEFAULT, "pcsx2gs_profiler_frame_delta"));
+            godhand::deepprof::setGsSnapshotProvider(g_profSnapshot);
+            godhand::deepprof::setGsControlProvider(g_profSetEnabled, g_profReset);
+            __android_log_print(ANDROID_LOG_INFO, "GodHandNative", "[gs] profiler hooks bound: snap=%p ctrl=%p delta=%p",
+                                reinterpret_cast<void*>(g_profSnapshot),
+                                reinterpret_cast<void*>(g_profSetEnabled),
+                                reinterpret_cast<void*>(g_profFrameDelta));
         }
         if (g_api)
         {
@@ -350,6 +482,13 @@ bool GSPcsx2Backend::Requested()
         const auto getApi = reinterpret_cast<Pcsx2GsGetApiFn>(GetProcAddress(module, "pcsx2gs_get_api"));
         g_api = getApi ? getApi(PCSX2GS_API_VERSION) : nullptr;
         g_setAspect = reinterpret_cast<void(__cdecl *)(uint32_t)>(GetProcAddress(module, "pcsx2gs_set_aspect"));
+        g_setOption = reinterpret_cast<void(__cdecl *)(const char *, const char *)>(GetProcAddress(module, "pcsx2gs_set_option"));
+        g_nativeDraw = reinterpret_cast<void(__cdecl *)(const Pcsx2GsNativeDraw *)>(GetProcAddress(module, "pcsx2gs_native_draw"));
+        g_nativeDrawEnd = reinterpret_cast<void(__cdecl *)()>(GetProcAddress(module, "pcsx2gs_native_draw_end"));
+        g_nativeReport = reinterpret_cast<uint32_t(__cdecl *)(char *, uint32_t)>(GetProcAddress(module, "pcsx2gs_native_report"));
+        g_nativeOn = reinterpret_cast<uint32_t(__cdecl *)()>(GetProcAddress(module, "pcsx2gs_native_on"));
+        g_nativeEvidence = reinterpret_cast<uint32_t(__cdecl *)(const char *)>(GetProcAddress(module, "pcsx2gs_native_evidence"));
+        g_nativePictures = reinterpret_cast<uint32_t(__cdecl *)(const char *)>(GetProcAddress(module, "pcsx2gs_native_pictures"));
         if (!g_api)
         {
             std::fprintf(stderr, "[gs] pcsx2gs.dll has no matching pcsx2gs_get_api (version %u); using the built-in GS\n",
@@ -369,6 +508,8 @@ extern "C" void GSPcsx2Backend_DetachHostWindow()
 {
 #if defined(__ANDROID__)
     g_surfaceValid.store(false, std::memory_order_release);
+    g_perfResetAfterPause.store(true, std::memory_order_release);
+    g_pendingShaderFlush.store(true, std::memory_order_release);
     __android_log_print(ANDROID_LOG_INFO, "GodHandNative", "GSPcsx2Backend::DetachHostWindow: surface marked invalid (backgrounded)");
 #endif
 }
@@ -454,6 +595,26 @@ void GSPcsx2Backend::SetOsd(const char *top, uint32_t topRgba, float topAlpha, c
 {
     if (g_api && g_child)
         g_api->set_osd(top, topRgba, topAlpha, bottom);
+}
+
+bool GSPcsx2Backend::SetOption(const char *key, const char *value)
+{
+    if (g_setOption && ps2x::gs::frame::liveOption(key, value))
+        return true;
+    ps2x::gs::frame::option(key, value);
+    if (!g_setOption)
+        return false;
+    g_setOption(key, value);
+    return true;
+}
+
+void GSPcsx2Backend::SetScale(float scale)
+{
+    if (scale < 0.25f)
+        return;
+    if (g_setOption && ps2x::gs::frame::liveOption("scale", std::to_string(scale).c_str()))
+        return;
+    g_pendingScale.store(scale, std::memory_order_relaxed);
 }
 
 void GSPcsx2Backend::SetMenu(void *draw, void *user)
@@ -618,6 +779,17 @@ bool GSPcsx2Backend::EnsureOpen()
         }
     }
     params.options = options.c_str();
+    ps2x::gs::frame::option("scale", std::to_string(params.scale).c_str());
+    for (size_t at = 0; at < options.size();)
+    {
+        const size_t end = options.find(';', at), eq = options.find('=', at);
+        if (end == std::string::npos)
+            break;
+        if (eq != std::string::npos && eq < end)
+            ps2x::gs::frame::option(options.substr(at, eq - at).c_str(), options.substr(eq + 1, end - eq - 1).c_str());
+        at = end + 1;
+    }
+    ps2x::gs::frame::option("settled", "1");
 #if defined(__ANDROID__)
     __android_log_print(ANDROID_LOG_INFO, "GodHandNative", "EnsureOpen: calling g_api->open (hwnd=%p, %ux%u, scale=%.1f, res=%s)...",
                         params.hwnd, params.width, params.height, params.scale, params.resources ? params.resources : "");
@@ -683,6 +855,41 @@ void GSPcsx2Backend::GsReset()
 {
     Reset();
 }
+
+static_assert(sizeof(NativeDrawVertex) == sizeof(Pcsx2GsNativeVertex) && offsetof(NativeDrawVertex, z) == offsetof(Pcsx2GsNativeVertex, z) &&
+                  offsetof(NativeDrawVertex, fog) == offsetof(Pcsx2GsNativeVertex, fog),
+              "native draw vertex layout");
+static_assert(sizeof(NativeScreenOp) == sizeof(Pcsx2GsScreenOp) && offsetof(NativeScreenOp, table) == offsetof(Pcsx2GsScreenOp, table) &&
+                  kScreenFill == PCSX2GS_SCREEN_FILL && kScreenMovie == PCSX2GS_SCREEN_MOVIE && kScreenFanWords == PCSX2GS_SCREEN_FAN_WORDS && kScreenFillAt == PCSX2GS_SCREEN_FILL_AT && kNativeDrawScreen == PCSX2GS_SCREEN_PROGRAM,
+              "screen effect layout");
+
+void GSPcsx2Backend::NativeDrawBegin(const NativeDraw &draw)
+{
+    if (!g_nativeDraw || !EnsureOpen())
+        return;
+    Pcsx2GsNativeDraw d{};
+    d.program = draw.program;
+    d.kick_pc = draw.kickPc;
+    d.count = draw.count;
+    d.has_prim = draw.hasPrim ? 1u : 0u;
+    d.prim = draw.prim;
+    d.vertices = reinterpret_cast<const Pcsx2GsNativeVertex *>(draw.vertices);
+    d.tag[0] = draw.tag[0];
+    d.tag[1] = draw.tag[1];
+    d.packet_omitted = draw.packetOmitted ? 1u : 0u;
+    g_nativeDraw(&d);
+}
+
+void GSPcsx2Backend::NativeDrawEnd()
+{
+    if (g_nativeDrawEnd && EnsureOpen())
+        g_nativeDrawEnd();
+}
+
+bool gsPcsx2NativeOn() { return g_nativeOnNow.load(std::memory_order_relaxed); }
+uint32_t gsPcsx2NativeReport(char *dst, uint32_t size) { return g_nativeReport ? g_nativeReport(dst, size) : 0u; }
+uint32_t gsPcsx2NativeEvidence(const char *base) { return g_nativeEvidence ? g_nativeEvidence(base) : 0u; }
+uint32_t gsPcsx2NativePictures(const char *base) { return g_nativePictures ? g_nativePictures(base) : 0u; }
 
 void GSPcsx2Backend::BeginTransfer(const GSTransferCommand &command)
 {
@@ -799,10 +1006,23 @@ void GSPcsx2Backend::VSync(const GSVSyncRegs &regs)
         return;
 
 #if defined(__ANDROID__)
-    if (!g_surfaceValid.load(std::memory_order_acquire))
+    if (g_pendingShaderFlush.exchange(false, std::memory_order_acq_rel))
     {
-        // Surface is detached in background; sleep ~16ms and skip presenting to prevent errors
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        const bool waitDisk = g_pendingShaderFlushWait.exchange(false, std::memory_order_acq_rel);
+        if (g_flushShaderCache)
+            g_flushShaderCache(waitDisk ? 1 : 0);
+        {
+            std::lock_guard<std::mutex> lock(g_shaderFlushMutex);
+            ++g_shaderFlushDoneSeq;
+        }
+        g_shaderFlushCv.notify_all();
+    }
+
+    if (!g_surfaceValid.load(std::memory_order_acquire) || g_perfEmulationPaused.load(std::memory_order_acquire))
+    {
+        // Surface is detached or activity is paused in background; sleep and skip presenting
+        g_perfResetAfterPause.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(g_perfEmulationPaused.load(std::memory_order_relaxed) ? 50 : 16));
         return;
     }
 
@@ -874,6 +1094,7 @@ void GSPcsx2Backend::VSync(const GSVSyncRegs &regs)
 
     const auto presentStart = std::chrono::steady_clock::now();
     g_api->vsync(reinterpret_cast<const Pcsx2GsPrivRegs *>(&regs));
+    g_nativeOnNow.store(g_nativeOn && g_nativeOn() != 0u, std::memory_order_relaxed);
     WriteFrameTime(presentStart);
     g_presents.fetch_add(1u, std::memory_order_relaxed);
 
@@ -989,18 +1210,30 @@ void GSPcsx2Backend::VSync(const GSVSyncRegs &regs)
 
     // Accurate, zero-overhead frametime & FPS recording at physical present boundary
     const auto presentEnd = std::chrono::steady_clock::now();
-    const float presentDurationMs = std::chrono::duration<float, std::milli>(presentEnd - presentStart).count();
-    const float rawGifMs = static_cast<float>(g_perfRawGifNs.exchange(0u, std::memory_order_relaxed)) * 1e-6f;
+    const int64_t presentNs = std::chrono::duration_cast<std::chrono::nanoseconds>(presentEnd - presentStart).count();
+    const float presentDurationMs = static_cast<float>(presentNs) * 1e-6f;
+    const uint64_t rawGifNs = g_perfRawGifNs.exchange(0u, std::memory_order_relaxed);
+    const float rawGifMs = static_cast<float>(rawGifNs) * 1e-6f;
     g_perfLastRawGifMs.store(rawGifMs, std::memory_order_relaxed);
-    if (g_perfLastPresent.time_since_epoch().count() != 0) {
+    const uint64_t nativeDrawNs = g_perfNativeDrawNs.exchange(0u, std::memory_order_relaxed);
+    const float nativeDrawMs = static_cast<float>(nativeDrawNs) * 1e-6f;
+    g_perfLastNativeDrawMs.store(nativeDrawMs, std::memory_order_relaxed);
+    // Report actual active CPU/GS submission + GIF work duration to ADPF (never idle VSync sleep).
+    const int64_t activeWorkNs = static_cast<int64_t>(rawGifNs + nativeDrawNs) + presentNs;
+    if (activeWorkNs > 0) {
+        godhand_perf_record_work_duration(activeWorkNs);
+    }
+    const bool resetAfterPause = g_perfResetAfterPause.exchange(false, std::memory_order_acq_rel);
+    if (!resetAfterPause && g_perfLastPresent.time_since_epoch().count() != 0) {
         const double deltaUs = std::chrono::duration<double, std::micro>(presentEnd - g_perfLastPresent).count();
-        godhand_perf_record_work_duration(static_cast<int64_t>(deltaUs * 1000.0));
         const float deltaMs = static_cast<float>(deltaUs / 1000.0);
-        // Exclude pauses/resumes (> 250ms or < 0.1ms) from skewing hitch metrics
-        if (deltaMs >= 0.1f && deltaMs <= 250.0f) {
-            const uint32_t head = g_perfRingHead.load(std::memory_order_relaxed);
-            g_perfRingMs[head % K_PERF_RING_SIZE] = deltaMs;
-            g_perfRingHead.store(head + 1, std::memory_order_release);
+        // Ignore multi-minute pauses while capturing real in-game freezes (> 250 ms) in spike telemetry.
+        if (deltaMs >= 0.1f && deltaMs <= 15000.0f) {
+            if (deltaMs <= 250.0f) {
+                const uint32_t head = g_perfRingHead.load(std::memory_order_relaxed);
+                g_perfRingMs[head % K_PERF_RING_SIZE] = deltaMs;
+                g_perfRingHead.store(head + 1, std::memory_order_release);
+            }
 
             g_perfWindowPresents++;
             if (deltaMs > g_perfWindowWorstMs) {
@@ -1008,13 +1241,35 @@ void GSPcsx2Backend::VSync(const GSVSyncRegs &regs)
             }
 
             // Zero-overhead Spike Detector: triggers telemetry snapshot only when a true frame drop occurs
-            if (g_perfSpikeLoggingEnabled.load(std::memory_order_relaxed)) {
+            if (g_perfSpikeLoggingEnabled.load(std::memory_order_relaxed) || godhand::deepprof::active() || deltaMs >= 100.0f) {
                 // Adaptive threshold: 60 FPS mode uses >= 24.0 ms; 30 FPS mode uses >= 44.0 ms
                 const float curGameFps = g_statGameFps.load(std::memory_order_relaxed);
                 const float spikeThreshold = (curGameFps >= 45.0f) ? 24.0f : 44.0f;
                 if (deltaMs >= spikeThreshold) {
                     godhand_perf_record_spike(GSPcsx2Backend::Presents(), deltaMs, presentDurationMs);
                 }
+            }
+            if (godhand::deepprof::active()) {
+                godhand::deepprof::FrameRecord fr{};
+                fr.frameNumber = GSPcsx2Backend::Presents();
+                fr.timestampNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                           presentEnd.time_since_epoch()).count());
+                fr.frametimeMs = deltaMs;
+                fr.presentMs = presentDurationMs;
+                fr.eeWorkMs = g_perfLastEeWorkMs.load(std::memory_order_relaxed);
+                fr.eeIdleMs = g_perfLastEeIdleMs.load(std::memory_order_relaxed);
+                fr.hostWaitMs = static_cast<float>(g_perfHostWaitNs.load(std::memory_order_relaxed)) * 1e-6f;
+                fr.rawGifMs = rawGifMs;
+                fr.nativeDrawMs = nativeDrawMs;
+                fr.vu1QueueDepth = ps2_async_vif_get_queue_depth();
+                fr.topGuestPc = g_perfLastActiveGuestPc.load(std::memory_order_relaxed);
+                ps2_audio_get_stats(&fr.audioFillPct, &fr.audioUnderruns);
+                if (g_profFrameDelta) {
+                    g_profFrameDelta(&fr.gpuMs, &fr.drawCalls, &fr.prims, &fr.renderPasses,
+                                     &fr.barriers, &fr.readbacks, &fr.textureUploads,
+                                     &fr.shaderCompiles, &fr.shaderCompileMs);
+                }
+                godhand::deepprof::recordFrameEnd(fr);
             }
         }
     }
@@ -1040,7 +1295,7 @@ void GSPcsx2Backend::VSync(const GSVSyncRegs &regs)
             const float smoothScreenFps = (prevScreenFps > 0.0f) ? (prevScreenFps * 0.7f + rawScreenFps * 0.3f) : rawScreenFps;
 
             const char *targetFpsEnv = std::getenv("GODHAND_TARGET_FPS_IDX");
-            const float targetGameFps = (targetFpsEnv && std::atoi(targetFpsEnv) == 0) ? 60.0f : 30.0f;
+            const float targetGameFps = (targetFpsEnv && std::atoi(targetFpsEnv) == 1) ? 60.0f : 30.0f;
             const float gameSpeed = (targetGameFps > 0.0f) ? ((smoothGameFps / targetGameFps) * 100.0f) : 100.0f;
 
             g_statScreenFps.store(smoothScreenFps, std::memory_order_relaxed);
@@ -1108,6 +1363,10 @@ void godhand_perf_add_rawgif_ns(uint64_t ns) {
     g_perfRawGifNs.fetch_add(ns, std::memory_order_relaxed);
 }
 
+void godhand_perf_add_nativedraw_ns(uint64_t ns) {
+    g_perfNativeDrawNs.fetch_add(ns, std::memory_order_relaxed);
+}
+
 bool godhand_perf_get_stats(float* outStats, int statsCount, float* outHistory, int historyCount) {
     if (outStats && statsCount >= 5) {
         outStats[0] = g_statScreenFps.load(std::memory_order_relaxed);
@@ -1160,6 +1419,35 @@ extern "C" void godhand_set_ultra_potato_mode(bool enabled) {
     g_ultraPotatoMode.store(val, std::memory_order_release);
     if (g_setUltraPotato) {
         g_setUltraPotato(val);
+    }
+}
+
+extern "C" void godhand_set_graphics_option(const char *key, const char *value) {
+    if (!key || !value)
+        return;
+    if (g_setOption) {
+        g_setOption(key, value);
+    } else {
+        pcsx2gs_set_option(key, value);
+    }
+}
+
+extern "C" void godhand_flush_shader_cache(bool syncWait) {
+    if (!g_flushShaderCache) {
+        return;
+    }
+    uint64_t startSeq = 0u;
+    if (syncWait) {
+        std::lock_guard<std::mutex> lock(g_shaderFlushMutex);
+        startSeq = g_shaderFlushDoneSeq;
+        g_pendingShaderFlushWait.store(true, std::memory_order_release);
+    }
+    g_pendingShaderFlush.store(true, std::memory_order_release);
+    if (syncWait) {
+        std::unique_lock<std::mutex> lock(g_shaderFlushMutex);
+        g_shaderFlushCv.wait_for(lock, std::chrono::milliseconds(350), [&] {
+            return g_shaderFlushDoneSeq != startSeq;
+        });
     }
 }
 
@@ -1217,13 +1505,18 @@ bool godhand_perf_is_logging_enabled() {
     return g_perfSpikeLoggingEnabled.load(std::memory_order_acquire);
 }
 
+bool godhand_perf_is_surface_valid() {
+    return g_surfaceValid.load(std::memory_order_acquire);
+}
+
 void godhand_perf_record_spike(
     uint64_t frameNumber,
     float totalFrametimeMs,
     float gsPresentTimeMs
 ) {
-    // Always record engine freezes (>= 100ms) even if general drop logger is off
-    if (!g_perfSpikeLoggingEnabled.load(std::memory_order_relaxed) && totalFrametimeMs < 100.0f) {
+    // Always record engine freezes (>= 100ms) or when Deep Profiler / drop logger is enabled
+    const bool dpOn = godhand::deepprof::active();
+    if (!g_perfSpikeLoggingEnabled.load(std::memory_order_relaxed) && !dpOn && totalFrametimeMs < 100.0f) {
         return;
     }
 
@@ -1247,12 +1540,27 @@ void godhand_perf_record_spike(
     ps2_audio_get_stats(&rec.audioBufferFillPct, &rec.audioUnderruns);
 
     const float rawGifMs = g_perfLastRawGifMs.load(std::memory_order_relaxed);
+    const float nativeDrawMs = g_perfLastNativeDrawMs.load(std::memory_order_relaxed);
 
     // Classify primary bottleneck
     const float eeComputeThresh = (g_statGameFps.load(std::memory_order_relaxed) < 45.0f) ? 26.0f : 14.0f;
     if (totalFrametimeMs >= 100.0f) {
-        std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
-                      "ENGINE FREEZE / STALL (PC: 0x%08X)", rec.topGuestPc);
+        if (nativeDrawMs >= 20.0f && nativeDrawMs >= rec.eeTimeMs && nativeDrawMs >= rec.gsPresentTimeMs && nativeDrawMs >= rawGifMs) {
+            std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
+                          "FREEZE: GS NativeDraw (%.1f ms | PC: 0x%08X)", nativeDrawMs, rec.topGuestPc);
+        } else if (rawGifMs >= 20.0f && rawGifMs >= rec.eeTimeMs && rawGifMs >= rec.gsPresentTimeMs) {
+            std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
+                          "FREEZE: GS RawGif / Shader (%.1f ms | PC: 0x%08X)", rawGifMs, rec.topGuestPc);
+        } else if (rec.gsPresentTimeMs >= 20.0f && rec.gsPresentTimeMs >= rec.eeTimeMs) {
+            std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
+                          "FREEZE: Vulkan Swapchain / GPU (%.1f ms | PC: 0x%08X)", rec.gsPresentTimeMs, rec.topGuestPc);
+        } else if (rec.vu1QueueDepth >= 2u && rec.eeTimeMs < 15.0f) {
+            std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
+                          "FREEZE: VU1 Queue / Sync Backpressure (Q:%u | PC: 0x%08X)", rec.vu1QueueDepth, rec.topGuestPc);
+        } else {
+            std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
+                          "ENGINE FREEZE / STALL (PC: 0x%08X | RawGif: %.1f | Nat: %.1f)", rec.topGuestPc, rawGifMs, nativeDrawMs);
+        }
     } else if (rec.eeTimeMs >= eeComputeThresh) {
         std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
                       "EE CPU Compute Bound (PC: 0x%08X)", rec.topGuestPc);
@@ -1262,6 +1570,9 @@ void godhand_perf_record_spike(
     } else if (rec.gsPresentTimeMs >= 8.0f) {
         std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
                       "Vulkan Swapchain / GPU Presentation Wait");
+    } else if (nativeDrawMs >= 10.0f) {
+        std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
+                      "GS NativeDraw / Shader (%.1f ms)", nativeDrawMs);
     } else if (rawGifMs >= 10.0f) {
         std::snprintf(rec.bottleneckReason, sizeof(rec.bottleneckReason),
                       "GS RawGif / Shader Compile (%.1f ms)", rawGifMs);
@@ -1315,10 +1626,24 @@ void godhand_perf_record_spike(
                 rec.vu1QueueDepth, rec.gsPresentTimeMs, rec.bottleneckReason);
         }
 
+#if defined(GODHAND_PGO_GEN)
+        if (g_sessionSpikeLog.size() + sizeof(entry) > 262144) {
+            g_sessionSpikeLog.erase(0, 65536);
+        }
+#else
         if (g_sessionSpikeLog.size() + sizeof(entry) > 65536) {
             g_sessionSpikeLog.erase(0, 16384);
         }
+#endif
         g_sessionSpikeLog += entry;
+        appendSpikeLineToDisk(entry);
+    }
+
+    if (dpOn) {
+        godhand::deepprof::recordAnomaly(
+            totalFrametimeMs >= 100.0f ? godhand::deepprof::kSevFreeze : godhand::deepprof::kSevWarn,
+            totalFrametimeMs >= 100.0f ? godhand::deepprof::kAnomFrameFreeze : godhand::deepprof::kAnomFrameDrop,
+            rec.topGuestPc, static_cast<uint64_t>(totalFrametimeMs * 100.0f), rec.bottleneckReason);
     }
 
     const uint32_t head = g_perfSpikeHead.load(std::memory_order_relaxed);
@@ -1340,9 +1665,26 @@ bool godhand_perf_get_last_spike_report(char *outBuf, size_t outSize) {
 bool godhand_perf_get_session_spike_log(char *outBuf, size_t outSize) {
     if (!outBuf || outSize == 0) return false;
     std::lock_guard<std::mutex> lock(g_spikeMutex);
+    const std::string diskPath = getSpikeLogFilePath();
+    if (!diskPath.empty()) {
+        if (std::FILE* fp = std::fopen(diskPath.c_str(), "rb")) {
+            std::fseek(fp, 0, SEEK_END);
+            const long totalLen = std::ftell(fp);
+            if (totalLen > 0) {
+                const long maxCopy = static_cast<long>(outSize - 1);
+                const long startOffset = (totalLen > maxCopy) ? (totalLen - maxCopy) : 0;
+                std::fseek(fp, startOffset, SEEK_SET);
+                const size_t readBytes = std::fread(outBuf, 1, static_cast<size_t>(std::min(totalLen, maxCopy)), fp);
+                outBuf[readBytes] = '\0';
+                std::fclose(fp);
+                return readBytes > 0;
+            }
+            std::fclose(fp);
+        }
+    }
     if (g_sessionSpikeLog.empty()) {
-        std::snprintf(outBuf, outSize, "No performance spikes or major frame drops recorded in this session. Running smoothly!");
-        return true;
+        outBuf[0] = '\0';
+        return false;
     }
     std::strncpy(outBuf, g_sessionSpikeLog.c_str(), outSize - 1);
     outBuf[outSize - 1] = '\0';
@@ -1354,6 +1696,32 @@ void godhand_perf_clear_session_spike_log() {
     g_sessionSpikeLog.clear();
     g_perfSpikeHead.store(0, std::memory_order_release);
     std::snprintf(g_lastSpikeReport, sizeof(g_lastSpikeReport), "Session spike log cleared.");
+    const std::string diskPath = getSpikeLogFilePath();
+    if (!diskPath.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(diskPath, ec);
+    }
+}
+
+void godhand_perf_log_note(const char *note) {
+    if (!note || !note[0]) return;
+    std::lock_guard<std::mutex> lock(g_spikeMutex);
+    std::string line(note);
+    if (line.back() != '\n') line.push_back('\n');
+#if defined(GODHAND_PGO_GEN)
+    if (g_sessionSpikeLog.size() + line.size() > 262144) {
+        g_sessionSpikeLog.erase(0, 65536);
+    }
+#else
+    if (g_sessionSpikeLog.size() + line.size() > 65536) {
+        g_sessionSpikeLog.erase(0, 16384);
+    }
+#endif
+    g_sessionSpikeLog += line;
+    appendSpikeLineToDisk(line.c_str());
+    if (godhand::deepprof::active()) {
+        godhand::deepprof::recordAnomaly(godhand::deepprof::kSevInfo, godhand::deepprof::kAnomNote, 0u, 0u, note);
+    }
 }
 
 } // extern "C"
@@ -1382,6 +1750,8 @@ void GSPcsx2Backend::AttachHostWindow(void *) {}
 void GSPcsx2Backend::HostTick() {}
 bool GSPcsx2Backend::Active() { return false; }
 void GSPcsx2Backend::SetOsd(const char *, uint32_t, float, const char *) {}
+bool GSPcsx2Backend::SetOption(const char *, const char *) { return false; }
+void GSPcsx2Backend::SetScale(float) {}
 void GSPcsx2Backend::SetMenu(void *, void *) {}
 void GSPcsx2Backend::SetMenuInput(const void *) {}
 void GSPcsx2Backend::SetHostUiVisible(bool) {}
@@ -1393,6 +1763,12 @@ bool GSPcsx2Backend::EnsureOpen() { return false; }
 void GSPcsx2Backend::Initialize(uint8_t *, uint32_t) {}
 void GSPcsx2Backend::Reset() {}
 void GSPcsx2Backend::GsReset() {}
+void GSPcsx2Backend::NativeDrawBegin(const NativeDraw &) {}
+void GSPcsx2Backend::NativeDrawEnd() {}
+bool gsPcsx2NativeOn() { return false; }
+uint32_t gsPcsx2NativeReport(char *, uint32_t) { return 0u; }
+uint32_t gsPcsx2NativeEvidence(const char *) { return 0u; }
+uint32_t gsPcsx2NativePictures(const char *) { return 0u; }
 void GSPcsx2Backend::BeginTransfer(const GSTransferCommand &) {}
 uint32_t GSPcsx2Backend::ConsumeLocalToHostBytes(uint8_t *, uint32_t) { return 0u; }
 void GSPcsx2Backend::SnapshotVram(std::vector<uint8_t> &out) const { out.clear(); }
@@ -1402,5 +1778,6 @@ void GSPcsx2Backend::RawGif(const uint8_t *, uint32_t) {}
 void GSPcsx2Backend::VSync(const GSVSyncRegs &) {}
 void GSPcsx2Backend::WriteFrameTime(std::chrono::steady_clock::time_point) {}
 std::string GSPcsx2Backend::TriggerDump(const std::string &) { return {}; }
+extern "C" void godhand_flush_shader_cache(bool) {}
 
 #endif // PS2X_HAS_PCSX2_GS

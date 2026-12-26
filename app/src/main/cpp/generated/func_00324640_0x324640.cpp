@@ -6,6 +6,7 @@
 
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "godhand/mod_file_layer.h"
 
 #ifdef PS2_FUNCTION_LOG_TRACKER
 #include "ps2_log.h"
@@ -17,6 +18,11 @@ void func_00324640_0x324640(uint8_t* __restrict rdram, R5900Context* __restrict 
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("func_00324640_0x324640");
 #endif
+
+    if (ctx->pc == 0x324640u && godhand::ModFileLayer::instance().tryOverrideAdxfRange(rdram, ctx)) {
+        ctx->pc = GPR_U32(ctx, 31);
+        return;
+    }
 
     if (__builtin_expect(ctx->pc != 0x324640u, 0)) {
         switch (ctx->pc) {

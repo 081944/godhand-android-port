@@ -31,6 +31,7 @@ class SettingsRepository(context: Context) {
         return k.endsWith("_idx") || k.endsWith("_idx_v2") || k.endsWith("_idx_v3") || k.endsWith("_idx_v4") || k.endsWith("_idx_v5") ||
                k.endsWith("_idx_v6") || k.endsWith("_idx_v7") ||
                k.endsWith("_mode") || k.endsWith("_slot") || k.endsWith("_multiplier") || k.endsWith("_lock") || k.endsWith("_costume") ||
+               k.startsWith("keymap_btn_") ||
                k == "cheat_speed_modifier" || k == "cheat_gene_costume" || k == "cheat_olivia_costume" ||
                k == "cheat_play_as_character" || k == "vibration_strength" ||
                k == "dev_max_queued_jobs" || k == "dev_max_queued_gif_kb" ||
@@ -113,6 +114,54 @@ class SettingsRepository(context: Context) {
     }
 
     companion object {
+        const val KEYCODE_UNBOUND = 0
+        const val KEYCODE_AXIS_LTRIGGER = -1001
+        const val KEYCODE_AXIS_RTRIGGER = -1002
+
+        val GAMEPAD_BUTTONS: List<GamepadButtonSpec> = listOf(
+            GamepadButtonSpec("circle", "○ 确认 (Circle)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_CIRCLE, android.view.KeyEvent.KEYCODE_BUTTON_B),
+            GamepadButtonSpec("cross", "✕ 取消 (Cross)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_CROSS, android.view.KeyEvent.KEYCODE_BUTTON_A),
+            GamepadButtonSpec("square", "□ 攻击 (Square)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_SQUARE, android.view.KeyEvent.KEYCODE_BUTTON_X),
+            GamepadButtonSpec("triangle", "△ 攻击 (Triangle)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_TRIANGLE, android.view.KeyEvent.KEYCODE_BUTTON_Y),
+            GamepadButtonSpec("l1", "L1", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_L1, android.view.KeyEvent.KEYCODE_BUTTON_L1),
+            GamepadButtonSpec("r1", "R1", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_R1, android.view.KeyEvent.KEYCODE_BUTTON_R1),
+            GamepadButtonSpec("l2", "L2", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_L2, android.view.KeyEvent.KEYCODE_BUTTON_L2),
+            GamepadButtonSpec("r2", "R2", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_R2, android.view.KeyEvent.KEYCODE_BUTTON_R2),
+            GamepadButtonSpec("l3", "L3 (左摇杆下压)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_L3, android.view.KeyEvent.KEYCODE_BUTTON_THUMBL),
+            GamepadButtonSpec("r3", "R3 (右摇杆下压)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_R3, android.view.KeyEvent.KEYCODE_BUTTON_THUMBR),
+            GamepadButtonSpec("start", "START", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_START, android.view.KeyEvent.KEYCODE_BUTTON_START),
+            GamepadButtonSpec("select", "SELECT", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_SELECT, android.view.KeyEvent.KEYCODE_BUTTON_SELECT),
+            GamepadButtonSpec("up", "方向键 上 (Up)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_UP, android.view.KeyEvent.KEYCODE_DPAD_UP),
+            GamepadButtonSpec("down", "方向键 下 (Down)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN),
+            GamepadButtonSpec("left", "方向键 左 (Left)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_LEFT, android.view.KeyEvent.KEYCODE_DPAD_LEFT),
+            GamepadButtonSpec("right", "方向键 右 (Right)", com.owaissseeee.godhand.ui.TouchControllerOverlay.BTN_RIGHT, android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        )
+
+        fun keyCodeDisplayName(keyCode: Int): String {
+            return when (keyCode) {
+                KEYCODE_UNBOUND -> "未映射 (Unbound)"
+                KEYCODE_AXIS_LTRIGGER -> "LT / L2 扳机"
+                KEYCODE_AXIS_RTRIGGER -> "RT / R2 扳机"
+                android.view.KeyEvent.KEYCODE_BUTTON_A -> "A / ✕ (下键)"
+                android.view.KeyEvent.KEYCODE_BUTTON_B -> "B / ○ (右键)"
+                android.view.KeyEvent.KEYCODE_BUTTON_X -> "X / □ (左键)"
+                android.view.KeyEvent.KEYCODE_BUTTON_Y -> "Y / △ (上键)"
+                android.view.KeyEvent.KEYCODE_BUTTON_L1 -> "L1 / LB"
+                android.view.KeyEvent.KEYCODE_BUTTON_R1 -> "R1 / RB"
+                android.view.KeyEvent.KEYCODE_BUTTON_L2 -> "L2 / LT"
+                android.view.KeyEvent.KEYCODE_BUTTON_R2 -> "R2 / RT"
+                android.view.KeyEvent.KEYCODE_BUTTON_THUMBL -> "L3"
+                android.view.KeyEvent.KEYCODE_BUTTON_THUMBR -> "R3"
+                android.view.KeyEvent.KEYCODE_BUTTON_START -> "START"
+                android.view.KeyEvent.KEYCODE_BUTTON_SELECT -> "SELECT"
+                android.view.KeyEvent.KEYCODE_DPAD_UP -> "D-Pad ↑"
+                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> "D-Pad ↓"
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> "D-Pad ←"
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> "D-Pad →"
+                else -> android.view.KeyEvent.keyCodeToString(keyCode).removePrefix("KEYCODE_")
+            }
+        }
+
         val isCortexA53OrPotato: Boolean by lazy {
             try {
                 val hw = android.os.Build.HARDWARE ?: ""
@@ -192,8 +241,8 @@ class SettingsRepository(context: Context) {
         set(value) = putInt("aspect_idx_v3", value.coerceIn(0, 2))
 
     var hudLayoutIdx: Int
-        get() = getSafeInt("hud_layout_idx", 0).coerceIn(0, 1) // 0: 16:9 Widescreen (Default), 1: 4:3 Original
-        set(value) = putInt("hud_layout_idx", value.coerceIn(0, 1))
+        get() = getSafeInt("hud_layout_idx_v2", 1).coerceIn(0, 1) // 0: Widescreen Stretch, 1: 4:3 Centered Original (Default)
+        set(value) = putInt("hud_layout_idx_v2", value.coerceIn(0, 1))
 
     var fpsIdx: Int
         get() {
@@ -638,5 +687,59 @@ class SettingsRepository(context: Context) {
             }
         }
         return list
+    }
+
+    // =========================================================================
+    // Custom Gamepad Button Mapping
+    // =========================================================================
+    data class GamepadButtonSpec(
+        val id: String,
+        val label: String,
+        val ps2Mask: Int,
+        val defaultKeyCode: Int
+    )
+
+    fun getMappedKeyCode(spec: GamepadButtonSpec): Int {
+        val prefKey = "keymap_btn_${spec.id}"
+        return if (prefs.contains(prefKey)) getSafeInt(prefKey, spec.defaultKeyCode) else spec.defaultKeyCode
+    }
+
+    fun setMappedKeyCode(spec: GamepadButtonSpec, keyCode: Int) {
+        prefs.edit().putInt("keymap_btn_${spec.id}", keyCode).apply()
+        saveAllToJsonFile()
+    }
+
+    fun resetKeyMappings() {
+        val editor = prefs.edit()
+        for (spec in GAMEPAD_BUTTONS) {
+            editor.remove("keymap_btn_${spec.id}")
+        }
+        editor.apply()
+        saveAllToJsonFile()
+    }
+
+    fun resolveMaskForKeyCode(keyCode: Int): Int {
+        if (keyCode == KEYCODE_UNBOUND) return 0
+        var mask = 0
+        for (spec in GAMEPAD_BUTTONS) {
+            val mapped = getMappedKeyCode(spec)
+            if (mapped == keyCode) {
+                mask = mask or spec.ps2Mask
+            }
+        }
+        return mask
+    }
+
+    fun resolveMaskForTrigger(isRight: Boolean): Int {
+        val axisCode = if (isRight) KEYCODE_AXIS_RTRIGGER else KEYCODE_AXIS_LTRIGGER
+        val digitalCode = if (isRight) android.view.KeyEvent.KEYCODE_BUTTON_R2 else android.view.KeyEvent.KEYCODE_BUTTON_L2
+        var mask = 0
+        for (spec in GAMEPAD_BUTTONS) {
+            val mapped = getMappedKeyCode(spec)
+            if (mapped == axisCode || mapped == digitalCode) {
+                mask = mask or spec.ps2Mask
+            }
+        }
+        return mask
     }
 }

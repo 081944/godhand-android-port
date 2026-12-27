@@ -15,8 +15,7 @@ object GhrModManager {
     private const val TAG = "GhrModManager"
 
     fun getModsDir(context: Context): File {
-        val base = context.getExternalFilesDir(null) ?: context.filesDir
-        return File(base, "mods")
+        return GodHandPaths.getModsDir(context)
     }
 
     /**
@@ -24,7 +23,7 @@ object GhrModManager {
      * from earlier builds so _DATA.AFS and GODHAND.FST remain pristine.
      */
     fun prepareModsDirectory(context: Context): String {
-        val cacheDir = File(context.filesDir, "godhand_cache")
+        val cacheDir = GodHandPaths.getGameCacheDir(context)
         restoreLegacyBackupIfPresent(cacheDir)
 
         val modsDir = getModsDir(context)

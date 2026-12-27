@@ -30,6 +30,9 @@ object SaveManager {
 
     fun getMemoryCardRoots(context: Context): List<File> {
         val list = mutableListOf<File>()
+        val activeCache = GodHandPaths.getGameCacheDir(context)
+        list.add(activeCache)
+        list.add(File(activeCache, "mc0"))
         list.add(context.filesDir)
         list.add(File(context.filesDir, "godhand_cache"))
         list.add(File(context.filesDir, "godhand_cache/mc0"))
@@ -231,8 +234,8 @@ object SaveManager {
 
     fun importSaveFromZip(context: Context, uri: Uri): Pair<Boolean, String> {
         val destMcdFile = File(context.filesDir, "Mcd001.ps2")
-        val primaryDir = File(context.filesDir, "godhand_cache")
-        val secondaryDir = File(context.filesDir, "godhand_cache/mc0")
+        val primaryDir = GodHandPaths.getGameCacheDir(context)
+        val secondaryDir = File(primaryDir, "mc0")
         if (!primaryDir.exists()) primaryDir.mkdirs()
         if (!secondaryDir.exists()) secondaryDir.mkdirs()
 

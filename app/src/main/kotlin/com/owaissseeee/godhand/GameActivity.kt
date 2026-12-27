@@ -322,9 +322,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     fun getSaveStatesDir(): java.io.File {
-        val dir = getExternalFilesDir("savestates") ?: java.io.File(filesDir, "savestates")
-        if (!dir.exists()) dir.mkdirs()
-        return dir
+        return GodHandPaths.getSaveStatesDir(this)
     }
 
     fun performQuickSave(slot: Int = settings.activeSaveStateSlot) {
@@ -642,27 +640,13 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             return
         }
 
-        if (touchOverlay.isMenuTouchActive) {
-            NativeBridge.onMenuBackPressed()
+        if (inGameSettingsDialog?.isShowing == true) {
+            inGameSettingsDialog?.dismiss()
             return
         }
 
-        val now = System.currentTimeMillis()
-        if (now - lastBackPressTimeMs < 2500L) {
-            backPressCount++
-        } else {
-            backPressCount = 1
-        }
-        lastBackPressTimeMs = now
-
-        if (backPressCount >= 2) {
-            // User pressed back 2-3 times in quick succession -> immediately show quit menu!
-            backPressCount = 0
-            showQuitConfirmationDialog()
-            return
-        }
-
-        showQuitConfirmationDialog()
+        // Only Back key triggers the in-game settings menu
+        showInGameSettingsDialog()
     }
 
     private fun checkConnectedControllers() {
@@ -716,6 +700,9 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
                 },
                 onLoadStateRequested = { slot ->
                     performQuickLoad(slot)
+                },
+                onExitGameRequested = {
+                    showQuitConfirmationDialog()
                 },
                 onSettingsChanged = {
                     touchOverlay.applySettings(settings)
@@ -850,28 +837,32 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
             val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
             var dpad = 0
-            if (hatX < -0.5f) dpad = dpad or TouchControllerOverlay.BTN_LEFT
-            if (hatX > 0.5f) dpad = dpad or TouchControllerOverlay.BTN_RIGHT
-            if (hatY < -0.5f) dpad = dpad or TouchControllerOverlay.BTN_UP
-            if (hatY > 0.5f) dpad = dpad or TouchControllerOverlay.BTN_DOWN
+            if (hatX < -0.5f) dpad = dpad or settings.resolveMaskForKeyCode(KeyEvent.KEYCODE_DPAD_LEFT)
+            if (hatX > 0.5f) dpad = dpad or settings.resolveMaskForKeyCode(KeyEvent.KEYCODE_DPAD_RIGHT)
+            if (hatY < -0.5f) dpad = dpad or settings.resolveMaskForKeyCode(KeyEvent.KEYCODE_DPAD_UP)
+            if (hatY > 0.5f) dpad = dpad or settings.resolveMaskForKeyCode(KeyEvent.KEYCODE_DPAD_DOWN)
 
-            // Triggers
+            // Triggers (supports custom remapping of LT / RT)
             val lt = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
             val rt = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
             var trig = 0
-            if (lt > 0.5f) trig = trig or TouchControllerOverlay.BTN_L2
-            if (rt > 0.5f) trig = trig or TouchControllerOverlay.BTN_R2
+            if (lt > 0.5f) trig = trig or settings.resolveMaskForTrigger(isRight = false)
+            if (rt > 0.5f) trig = trig or settings.resolveMaskForTrigger(isRight = true)
 
-            val dynamicBits = TouchControllerOverlay.BTN_LEFT or TouchControllerOverlay.BTN_RIGHT or
-                    TouchControllerOverlay.BTN_UP or TouchControllerOverlay.BTN_DOWN or
-                    TouchControllerOverlay.BTN_L2 or TouchControllerOverlay.BTN_R2
-            physicalPadMask = (physicalPadMask and dynamicBits.inv()) or dpad or trig
+            physicalHatMask = dpad
+            physicalTriggerMask = trig
+            val combinedMask = physicalDigitalMask or physicalHatMask or physicalTriggerMask
+            physicalPadMask = combinedMask
 
-            NativeBridge.updatePadState(physicalPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
+            NativeBridge.updatePadState(combinedMask, physicalLx, physicalLy, physicalRx, physicalRy)
             return true
         }
         return super.onGenericMotionEvent(event)
     }
+
+    private var physicalDigitalMask = 0
+    private var physicalHatMask = 0
+    private var physicalTriggerMask = 0
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -889,7 +880,8 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             val mask = mapKeyCodeToMask(keyCode)
             if (mask != 0) {
-                physicalPadMask = physicalPadMask or mask
+                physicalDigitalMask = physicalDigitalMask or mask
+                physicalPadMask = physicalDigitalMask or physicalHatMask or physicalTriggerMask
                 NativeBridge.updatePadState(physicalPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
                 return true
             }
@@ -909,7 +901,8 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             val mask = mapKeyCodeToMask(keyCode)
             if (mask != 0) {
-                physicalPadMask = physicalPadMask and mask.inv()
+                physicalDigitalMask = physicalDigitalMask and mask.inv()
+                physicalPadMask = physicalDigitalMask or physicalHatMask or physicalTriggerMask
                 NativeBridge.updatePadState(physicalPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
                 return true
             }
@@ -918,25 +911,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun mapKeyCodeToMask(keyCode: Int): Int {
-        return when (keyCode) {
-            KeyEvent.KEYCODE_BUTTON_A -> TouchControllerOverlay.BTN_CROSS
-            KeyEvent.KEYCODE_BUTTON_B -> TouchControllerOverlay.BTN_CIRCLE
-            KeyEvent.KEYCODE_BUTTON_X -> TouchControllerOverlay.BTN_SQUARE
-            KeyEvent.KEYCODE_BUTTON_Y -> TouchControllerOverlay.BTN_TRIANGLE
-            KeyEvent.KEYCODE_BUTTON_L1 -> TouchControllerOverlay.BTN_L1
-            KeyEvent.KEYCODE_BUTTON_R1 -> TouchControllerOverlay.BTN_R1
-            KeyEvent.KEYCODE_BUTTON_L2 -> TouchControllerOverlay.BTN_L2
-            KeyEvent.KEYCODE_BUTTON_R2 -> TouchControllerOverlay.BTN_R2
-            KeyEvent.KEYCODE_BUTTON_START -> TouchControllerOverlay.BTN_START
-            KeyEvent.KEYCODE_BUTTON_SELECT -> TouchControllerOverlay.BTN_SELECT
-            KeyEvent.KEYCODE_BUTTON_THUMBL -> TouchControllerOverlay.BTN_L3
-            KeyEvent.KEYCODE_BUTTON_THUMBR -> TouchControllerOverlay.BTN_R3
-            KeyEvent.KEYCODE_DPAD_UP -> TouchControllerOverlay.BTN_UP
-            KeyEvent.KEYCODE_DPAD_DOWN -> TouchControllerOverlay.BTN_DOWN
-            KeyEvent.KEYCODE_DPAD_LEFT -> TouchControllerOverlay.BTN_LEFT
-            KeyEvent.KEYCODE_DPAD_RIGHT -> TouchControllerOverlay.BTN_RIGHT
-            else -> 0
-        }
+        return settings.resolveMaskForKeyCode(keyCode)
     }
 
     private fun isGamepadEvent(source: Int): Boolean {
@@ -1127,7 +1102,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         NativeBridge.setUltraPotatoMode(ultraPotatoMode)
         settings.syncGraphicsOptionsToNative()
 
-        val cachePath = java.io.File(filesDir, "godhand_cache").absolutePath
+        val cachePath = GodHandPaths.getGameCacheDir(this).absolutePath
         val modsPath = GhrModManager.prepareModsDirectory(this)
         NativeBridge.setGameCacheDirectory(cachePath)
         NativeBridge.setModsDirectory(modsPath, cachePath)

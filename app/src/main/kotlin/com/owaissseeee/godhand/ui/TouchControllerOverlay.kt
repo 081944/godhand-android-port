@@ -958,12 +958,6 @@ class TouchControllerOverlay(context: Context) : View(context) {
                 drawMenuDebugOverlay(canvas, w, h)
             }
 
-            // User requirement: Settings button must NEVER hide at any time, must be visible and pressable
-            drawSettingsAndMenuButtons(canvas, w, h)
-
-            // Circular back button permanently rendered when menu touch is active (except Pause Root)
-            drawCircularBackButton(canvas, w, h, screenId)
-
             if (!isEditMode) {
                 drawFpsOverlay(canvas)
             }
@@ -971,7 +965,6 @@ class TouchControllerOverlay(context: Context) : View(context) {
         }
 
         if (isCutsceneTouchActive && !isEditMode) {
-            drawSettingsAndMenuButtons(canvas, w, h)
             drawFpsOverlay(canvas)
             if (!cutsceneSkipDispatched) {
                 drawCutsceneSkipOverlay(canvas, w, h)
@@ -989,8 +982,9 @@ class TouchControllerOverlay(context: Context) : View(context) {
                 drawRightStick(canvas, w, h)
             }
 
-            // Draw Buttons (Filtering dodge buttons based on dodgeMode)
+            // Draw Buttons (Filtering dodge buttons and hidden top SETTINGS/MENU buttons)
             for (btn in buttons) {
+                if (btn.id == "SETTINGS" || btn.id == "MENU") continue
                 if (btn.isDodgeButton && dodgeMode != DODGE_MODE_BUTTONS) continue
 
                 val bx = w * btn.normX
@@ -1005,9 +999,6 @@ class TouchControllerOverlay(context: Context) : View(context) {
                     canvas.drawCircle(bx, by, br + 5f * density, editSelectedStrokePaint)
                 }
             }
-        } else {
-            // If touch controls are hidden for physical gamepad, always keep EXIT and SETTINGS accessible
-            drawSettingsAndMenuButtons(canvas, w, h)
         }
 
         // 2. Draw Performance HUD Overlay (if not in edit mode)
@@ -1238,28 +1229,25 @@ class TouchControllerOverlay(context: Context) : View(context) {
             val x = event.getX(idx)
             val y = event.getY(idx)
 
-            // User requirement: Settings button must ALWAYS be pressable even with direct menu touch active
-            if (handleSettingsAndMenuTouch(pid, action, x, y, w, h)) {
-                return true
-            }
+            // 2. Check [✏️ EDIT] button tap (only when debug boxes are visible)
+            if (repo.showMenuDebugBoxes) {
+                val editBtnW = if (isHitboxEditMode) editBtnWDone else editBtnWEdit
+                val editBtnH = 22f * density
+                val hudX = w - lastHudW - 10f * density
+                val editBtnX = hudX - editBtnW - 6f * density
+                val editBtnY = 6f * density
 
-            // 2. Check [✏️ EDIT] button tap
-            val editBtnW = if (isHitboxEditMode) editBtnWDone else editBtnWEdit
-            val editBtnH = 22f * density
-            val hudX = w - lastHudW - 10f * density
-            val editBtnX = hudX - editBtnW - 6f * density
-            val editBtnY = 6f * density
-
-            if (x >= editBtnX && x <= editBtnX + editBtnW && y >= editBtnY && y <= editBtnY + editBtnH) {
-                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-                    hapticTick()
-                    isHitboxEditMode = !isHitboxEditMode
-                    if (!isHitboxEditMode) {
-                        cropDragPointerId = -1
-                        activeCropHandle = null
+                if (x >= editBtnX && x <= editBtnX + editBtnW && y >= editBtnY && y <= editBtnY + editBtnH) {
+                    if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                        hapticTick()
+                        isHitboxEditMode = !isHitboxEditMode
+                        if (!isHitboxEditMode) {
+                            cropDragPointerId = -1
+                            activeCropHandle = null
+                        }
+                        invalidate()
+                        return true
                     }
-                    invalidate()
-                    return true
                 }
             }
 
@@ -1268,53 +1256,11 @@ class TouchControllerOverlay(context: Context) : View(context) {
                 return handleHitboxEditTouch(event, w, h)
             }
 
-            // 4. Circular Back Button at bottom-right (except Screen 2: PAUSE ROOT)
-            NativeBridge.getMenuDebugInfo(menuDebugInfoArray)
-            val screenId = menuDebugInfoArray[0]
-            if (screenId != 2) {
-                val backRadius = 22f * density
-                val backCx = w - 38f * density
-                val backCy = h - 36f * density
-                val distBack = hypot(x - backCx, y - backCy)
-
-                if (backButtonPointerId == pid) {
-                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
-                        backButtonPointerId = -1
-                        invalidate()
-                        onBackTriggered?.invoke()
-                        return true
-                    }
-                    if (action == MotionEvent.ACTION_CANCEL) {
-                        backButtonPointerId = -1
-                        invalidate()
-                        return true
-                    }
-                    if (action == MotionEvent.ACTION_MOVE) {
-                        return true
-                    }
-                }
-
-                if (distBack <= backRadius * 1.5f) {
-                    if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-                        backButtonPointerId = pid
-                        hapticTick()
-                        invalidate()
-                        return true
-                    }
-                }
-            }
-
+            // Direct menu touch pass-through (bottom-right circular back button is hidden)
             return menuTouchHandler.onTouchEvent(event)
         }
 
         if (isCutsceneTouchActive) {
-            val x = event.getX(idx)
-            val y = event.getY(idx)
-
-            if (handleSettingsAndMenuTouch(pid, action, x, y, w, h)) {
-                return true
-            }
-
             when (action) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                     if (cutsceneHoldPointerId == -1) {
@@ -1349,8 +1295,9 @@ class TouchControllerOverlay(context: Context) : View(context) {
                 // Virtual Buttons
                 var hitButton = false
                 for (btn in buttons) {
+                    if (btn.id == "MENU" || btn.id == "SETTINGS") continue
                     if (btn.isDodgeButton && dodgeMode != DODGE_MODE_BUTTONS) continue
-                    if (!showTouchControls && btn.id != "MENU" && btn.id != "SETTINGS") continue
+                    if (!showTouchControls) continue
 
                     val bx = w * btn.normX
                     val by = h * btn.normY

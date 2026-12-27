@@ -37,6 +37,7 @@ class SettingsDialog(
     private val onPickTextureFolderRequested: (() -> Unit)? = null,
     private val onSaveStateRequested: ((slot: Int) -> Unit)? = null,
     private val onLoadStateRequested: ((slot: Int) -> Unit)? = null,
+    private val onExitGameRequested: (() -> Unit)? = null,
     private val onSettingsChanged: (() -> Unit)? = null
 ) : Dialog(context, R.style.Theme_GodHandFullscreenDialog) {
 
@@ -147,6 +148,23 @@ class SettingsDialog(
         sidebar.addView(tabsScrollView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
+
+        if (isMidGame && onExitGameRequested != null) {
+            val btnExitGame = Button(context).apply {
+                text = "退出游戏 (EXIT)"
+                textSize = 11f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(0xFFF87171.toInt())
+                setBackgroundResource(R.drawable.btn_god_hand_secondary)
+                setOnClickListener {
+                    dismiss()
+                    onExitGameRequested.invoke()
+                }
+            }
+            sidebar.addView(btnExitGame, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 36.dpToPx()
+            ).apply { setMargins(0, 8.dpToPx(), 0, 0) })
+        }
 
         root.addView(sidebar, LinearLayout.LayoutParams(
             188.dpToPx(), LinearLayout.LayoutParams.MATCH_PARENT
@@ -281,6 +299,29 @@ class SettingsDialog(
                     or View.SYSTEM_UI_FLAG_FULLSCREEN
             )
         }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // Unify UI confirm = O (KEYCODE_BUTTON_B) and cancel = X (KEYCODE_BUTTON_A)
+        when (event.keyCode) {
+            android.view.KeyEvent.KEYCODE_BUTTON_B -> {
+                val mapped = android.view.KeyEvent(
+                    event.downTime, event.eventTime, event.action,
+                    android.view.KeyEvent.KEYCODE_DPAD_CENTER, event.repeatCount, event.metaState,
+                    event.deviceId, event.scanCode, event.flags, event.source
+                )
+                return super.dispatchKeyEvent(mapped)
+            }
+            android.view.KeyEvent.KEYCODE_BUTTON_A -> {
+                val mapped = android.view.KeyEvent(
+                    event.downTime, event.eventTime, event.action,
+                    android.view.KeyEvent.KEYCODE_BACK, event.repeatCount, event.metaState,
+                    event.deviceId, event.scanCode, event.flags, event.source
+                )
+                return super.dispatchKeyEvent(mapped)
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onStart() {
@@ -496,6 +537,15 @@ class SettingsDialog(
             if (isMidGame) {
                 NativeBridge.setAspectRatio(pos)
             }
+        }
+
+        addSpinnerRow(
+            "UI & CG 比例 (HUD / CG Aspect)",
+            listOf("宽屏拉伸 (Stretch with Widescreen)", "4:3 居中原版比例 (4:3 Centered - Default)"),
+            settings.hudLayoutIdx
+        ) { pos ->
+            settings.hudLayoutIdx = pos
+            NativeBridge.setHudLayout(pos)
         }
 
         addSpinnerRow(
@@ -914,6 +964,71 @@ class SettingsDialog(
             settings.vibrationStrength = pct
             onSettingsChanged?.invoke()
         }
+
+        addSectionHeader("CUSTOM GAMEPAD BUTTON MAPPING (自定义按键映射)")
+
+        for (spec in SettingsRepository.GAMEPAD_BUTTONS) {
+            val currentCode = settings.getMappedKeyCode(spec)
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.card_god_hand)
+                setPadding(12.dpToPx(), 8.dpToPx(), 12.dpToPx(), 8.dpToPx())
+                isFocusable = true
+                isClickable = true
+                setOnClickListener {
+                    showKeyRemapDialog(spec)
+                }
+            }
+            val tvLabel = TextView(context).apply {
+                text = spec.label
+                textSize = 12.5f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(0xFFF8FAFC.toInt())
+            }
+            val tvMapped = TextView(context).apply {
+                text = SettingsRepository.keyCodeDisplayName(currentCode)
+                textSize = 11.5f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(0xFFFDE047.toInt())
+                gravity = Gravity.END
+                setPadding(8.dpToPx(), 0, 8.dpToPx(), 0)
+            }
+            val btnRemap = Button(context).apply {
+                text = "映射"
+                textSize = 11f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(0xFFFFFFFF.toInt())
+                setBackgroundResource(R.drawable.btn_god_hand_secondary)
+                setPadding(12.dpToPx(), 0, 12.dpToPx(), 0)
+                setOnClickListener {
+                    showKeyRemapDialog(spec)
+                }
+            }
+            row.addView(tvLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f))
+            row.addView(tvMapped, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f))
+            row.addView(btnRemap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, 34.dpToPx()))
+            contentContainer.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 5.dpToPx()) })
+        }
+
+        val btnResetKeys = Button(context).apply {
+            text = "↺ 恢复默认按键映射 (RESET DEFAULT KEYS)"
+            textSize = 11.5f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(0xFFF87171.toInt())
+            setBackgroundResource(R.drawable.btn_god_hand_secondary)
+            setOnClickListener {
+                settings.resetKeyMappings()
+                onSettingsChanged?.invoke()
+                android.widget.Toast.makeText(context, "已恢复默认按键映射", android.widget.Toast.LENGTH_SHORT).show()
+                buildTabContent()
+            }
+        }
+        contentContainer.addView(btnResetKeys, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 40.dpToPx()
+        ).apply { setMargins(0, 4.dpToPx(), 0, 10.dpToPx()) })
 
         if (isMidGame && onEditControlsRequested != null) {
             val btnEdit = Button(context).apply {
@@ -2131,6 +2246,126 @@ class SettingsDialog(
             sw.toggle()
         }
         return card
+    }
+
+    private fun showKeyRemapDialog(spec: SettingsRepository.GamepadButtonSpec) {
+        val currentCode = settings.getMappedKeyCode(spec)
+        val captureDialog = object : Dialog(context) {
+            private var captured = false
+
+            private fun commitBinding(code: Int) {
+                if (captured) return
+                captured = true
+                settings.setMappedKeyCode(spec, code)
+                onSettingsChanged?.invoke()
+                android.widget.Toast.makeText(
+                    context,
+                    "${spec.label} → ${SettingsRepository.keyCodeDisplayName(code)}",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+                dismiss()
+                buildTabContent()
+            }
+
+            override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                val kc = event.keyCode
+                if (kc == android.view.KeyEvent.KEYCODE_BACK) {
+                    if (event.action == android.view.KeyEvent.ACTION_UP) dismiss()
+                    return true
+                }
+                if (kc == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+                    kc == android.view.KeyEvent.KEYCODE_VOLUME_DOWN ||
+                    kc == android.view.KeyEvent.KEYCODE_VOLUME_MUTE ||
+                    kc == android.view.KeyEvent.KEYCODE_POWER ||
+                    kc == android.view.KeyEvent.KEYCODE_HOME
+                ) {
+                    return super.dispatchKeyEvent(event)
+                }
+                if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    commitBinding(kc)
+                    return true
+                }
+                return true
+            }
+
+            override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+                if (event.getAxisValue(android.view.MotionEvent.AXIS_LTRIGGER) > 0.5f) {
+                    commitBinding(SettingsRepository.KEYCODE_AXIS_LTRIGGER)
+                    return true
+                }
+                if (event.getAxisValue(android.view.MotionEvent.AXIS_RTRIGGER) > 0.5f) {
+                    commitBinding(SettingsRepository.KEYCODE_AXIS_RTRIGGER)
+                    return true
+                }
+                val hatX = event.getAxisValue(android.view.MotionEvent.AXIS_HAT_X)
+                val hatY = event.getAxisValue(android.view.MotionEvent.AXIS_HAT_Y)
+                when {
+                    hatX < -0.5f -> { commitBinding(android.view.KeyEvent.KEYCODE_DPAD_LEFT); return true }
+                    hatX > 0.5f -> { commitBinding(android.view.KeyEvent.KEYCODE_DPAD_RIGHT); return true }
+                    hatY < -0.5f -> { commitBinding(android.view.KeyEvent.KEYCODE_DPAD_UP); return true }
+                    hatY > 0.5f -> { commitBinding(android.view.KeyEvent.KEYCODE_DPAD_DOWN); return true }
+                }
+                return super.onGenericMotionEvent(event)
+            }
+        }
+
+        captureDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        captureDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.dialog_god_hand_bg)
+            setPadding(28.dpToPx(), 22.dpToPx(), 28.dpToPx(), 22.dpToPx())
+        }
+        val title = TextView(context).apply {
+            text = "自定义按键映射"
+            textSize = 16f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(0xFFFDE047.toInt())
+        }
+        val msg = TextView(context).apply {
+            text = "请按下手柄上要映射到【${spec.label}】的按键或扳机...\n\n当前映射：${SettingsRepository.keyCodeDisplayName(currentCode)}\n（按系统返回键可取消）"
+            textSize = 13f
+            setTextColor(0xFFE2E8F0.toInt())
+            setPadding(0, 12.dpToPx(), 0, 18.dpToPx())
+        }
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        val btnUnbind = Button(context).apply {
+            text = "清除绑定"
+            textSize = 11.5f
+            setTextColor(0xFFF87171.toInt())
+            setBackgroundResource(R.drawable.btn_god_hand_secondary)
+            isFocusable = false
+            setOnClickListener {
+                settings.setMappedKeyCode(spec, SettingsRepository.KEYCODE_UNBOUND)
+                onSettingsChanged?.invoke()
+                captureDialog.dismiss()
+                buildTabContent()
+            }
+        }
+        val btnCancel = Button(context).apply {
+            text = "取消"
+            textSize = 11.5f
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundResource(R.drawable.btn_god_hand_secondary)
+            isFocusable = false
+            setOnClickListener {
+                captureDialog.dismiss()
+            }
+        }
+        btnRow.addView(btnUnbind, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, 36.dpToPx()).apply {
+            setMargins(0, 0, 10.dpToPx(), 0)
+        })
+        btnRow.addView(btnCancel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, 36.dpToPx()))
+
+        root.addView(title)
+        root.addView(msg)
+        root.addView(btnRow)
+        captureDialog.setContentView(root)
+        captureDialog.show()
     }
 
     private fun Int.dpToPx(): Int = (this * context.resources.displayMetrics.density).toInt()

@@ -17,7 +17,7 @@ object GodHandCrashHelper {
     private const val KEY_LAST_EXIT_TS = "last_seen_exit_ts"
 
     fun install(context: Context, processTag: String) {
-        val cacheDir = File(context.filesDir, "godhand_cache").apply { mkdirs() }
+        val cacheDir = GodHandPaths.getGameCacheDir(context)
         try {
             NativeBridge.setGameCacheDirectory(cacheDir.absolutePath)
         } catch (_: Throwable) {}
@@ -57,7 +57,7 @@ object GodHandCrashHelper {
             val lastSeen = prefs.getLong(KEY_LAST_EXIT_TS, 0L)
             var newestTs = lastSeen
 
-            val cacheDir = File(context.filesDir, "godhand_cache").apply { mkdirs() }
+            val cacheDir = GodHandPaths.getGameCacheDir(context)
             val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
             for (info in exits.sortedBy { it.timestamp }) {
@@ -124,7 +124,7 @@ object GodHandCrashHelper {
             NativeBridge.clearCrashLog()
         } catch (_: Throwable) {}
         try {
-            val logDir = File(context.filesDir, "godhand_cache/logs")
+            val logDir = File(GodHandPaths.getGameCacheDir(context), "logs")
             File(logDir, "session_spikes.log").delete()
             File(logDir, "crash_log.txt").delete()
         } catch (_: Throwable) {}

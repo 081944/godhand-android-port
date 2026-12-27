@@ -348,6 +348,31 @@ class MainActivity : ComponentActivity() {
         return null
     }
 
+    private var launchedGameDirectly = false
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // Unify UI confirm = O (KEYCODE_BUTTON_B) and cancel = X (KEYCODE_BUTTON_A)
+        when (event.keyCode) {
+            android.view.KeyEvent.KEYCODE_BUTTON_B -> {
+                val mapped = android.view.KeyEvent(
+                    event.downTime, event.eventTime, event.action,
+                    android.view.KeyEvent.KEYCODE_DPAD_CENTER, event.repeatCount, event.metaState,
+                    event.deviceId, event.scanCode, event.flags, event.source
+                )
+                return super.dispatchKeyEvent(mapped)
+            }
+            android.view.KeyEvent.KEYCODE_BUTTON_A -> {
+                val mapped = android.view.KeyEvent(
+                    event.downTime, event.eventTime, event.action,
+                    android.view.KeyEvent.KEYCODE_BACK, event.repeatCount, event.metaState,
+                    event.deviceId, event.scanCode, event.flags, event.source
+                )
+                return super.dispatchKeyEvent(mapped)
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -370,11 +395,15 @@ class MainActivity : ComponentActivity() {
         setupMenuButtons()
         updateBottomBadge()
 
-        // As soon as app opens: check if ISO is added yet
+        // Direct boot into game when data is ready (skip launcher screen)
         if (!processor.isCacheReady()) {
             showIsoPromptDialog()
         } else if (!isShaderCacheReady()) {
-            startShaderPrecompilation()
+            startShaderPrecompilation(autoBootOnSuccess = true)
+        } else {
+            launchedGameDirectly = true
+            bootGameActivity()
+            finish()
         }
     }
 
@@ -397,8 +426,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         // Clear persistent session & crash logs only when the whole APK closes,
-        // NOT when GameActivity (:game) finishes or crashes.
-        if (isFinishing && !isChangingConfigurations) {
+        // NOT when GameActivity (:game) finishes or when auto-booting directly into GameActivity.
+        if (isFinishing && !isChangingConfigurations && !launchedGameDirectly) {
             GodHandCrashHelper.clearAllLogs(this)
         }
         super.onDestroy()

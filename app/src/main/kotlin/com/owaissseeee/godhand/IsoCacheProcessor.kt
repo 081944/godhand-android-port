@@ -21,19 +21,26 @@ data class CacheProgress(
 class IsoCacheProcessor(private val context: Context) {
 
     val cacheDir: File
-        get() = File(context.filesDir, "godhand_cache").apply { mkdirs() }
+        get() = GodHandPaths.getGameCacheDir(context)
 
     fun isCacheReady(): Boolean {
         val marker = File(cacheDir, ".cache_verified_v1")
         val elf = File(cacheDir, "SLUS_215.03")
         val afs = File(cacheDir, "GODHAND.AFS")
         val dataAfs = File(cacheDir, "_DATA.AFS")
-        if (marker.exists() && elf.exists() && (afs.exists() || dataAfs.exists() || File(cacheDir, "disc.iso").exists())) {
+        val hasDiscData = elf.exists() && (afs.exists() || dataAfs.exists() || File(cacheDir, "disc.iso").exists())
+        if (hasDiscData) {
             val ims = File(cacheDir, "MODULES/IRX.IMS")
             val sdrdrv = File(cacheDir, "MODULES/SDRDRV.IRX")
             val sdrdrvLower = File(cacheDir, "MODULES/sdrdrv.irx")
             if (ims.exists() && (!sdrdrv.exists() && !sdrdrvLower.exists())) {
                 NativeBridge.unpackImsArchive(cacheDir.absolutePath)
+            }
+            if (!marker.exists()) {
+                try {
+                    NativeBridge.buildAfsFastIndex(cacheDir.absolutePath)
+                    marker.writeText("verified:external\n")
+                } catch (_: Throwable) {}
             }
             return true
         }

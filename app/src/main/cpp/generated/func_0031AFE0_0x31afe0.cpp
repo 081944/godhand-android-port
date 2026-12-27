@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include "godhand/region.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_runtime.h"
 #include <ps2_recompiled_functions.h>
@@ -74,7 +75,7 @@ void func_0031AFE0_0x31afe0(uint8_t* __restrict rdram, R5900Context* __restrict 
     }
     // 0x31b01c: 0x14400004  bnez        $v0, . + 4 + (0x4 << 2)
     {
-        const bool branch_taken_0x31b01c = (GPR_U64(ctx, 2) != GPR_U64(ctx, 0));
+        const bool branch_taken_0x31b01c = godhand::region::useWesternPad;
         // 0x31b020: 0x24060001  addiu       $a2, $zero, 0x1 (Delay Slot)
         SET_GPR_S32(ctx, 6, (int32_t)ADD32(GPR_U32(ctx, 0), 1));
         if (branch_taken_0x31b01c) {

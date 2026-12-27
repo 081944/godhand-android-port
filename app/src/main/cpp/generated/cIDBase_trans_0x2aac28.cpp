@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include "godhand/region.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_runtime.h"
 #include <ps2_recompiled_functions.h>
@@ -140,7 +141,7 @@ label_2aac70:
     }
     // 0x2aac88: 0x14400012  bnez        $v0, . + 4 + (0x12 << 2)
     {
-        const bool branch_taken_0x2aac88 = (GPR_U64(ctx, 2) != GPR_U64(ctx, 0));
+        const bool branch_taken_0x2aac88 = GPR_U64(ctx, 2) != 0 && !godhand::region::useLocalFont(rdram, PS2_RAM_SIZE, FAST_READ32(0x7479F8u), GPR_U32(ctx, 4));
         // 0x2aac8c: 0x3c050045  lui         $a1, 0x45 (Delay Slot)
         SET_GPR_S32(ctx, 5, (int32_t)((uint32_t)69 << 16));
         if (branch_taken_0x2aac88) {

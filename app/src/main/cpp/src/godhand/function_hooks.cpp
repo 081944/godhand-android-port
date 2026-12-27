@@ -1708,6 +1708,38 @@ namespace godhand
                 "Olivia Costume modifier hook");
         }
 
+        constexpr uint32_t kMeasurePage = 0x002B0610u;
+        if (runtime.hasFunction(kMeasurePage))
+        {
+            FunctionHooks::instance().replace(
+                kMeasurePage,
+                "cMessDrawFont_measurePage_guard",
+                [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+                    const uint32_t strPtr = GPR_U32(ctx, 5);
+                    uint64_t head8 = 0;
+                    const bool bad = !rdram || strPtr == 0u || strPtr + 8u > PS2_RAM_SIZE ||
+                                     (std::memcpy(&head8, rdram + strPtr, 8), head8 == 0ull);
+                    if (bad) {
+                        const uint32_t outWidthPtr = GPR_U32(ctx, 6);
+                        const uint32_t outHeightPtr = GPR_U32(ctx, 7);
+                        if (outWidthPtr != 0u && outWidthPtr + 4u <= PS2_RAM_SIZE) {
+                            WRITE32(outWidthPtr, 0u);
+                        }
+                        if (outHeightPtr != 0u && outHeightPtr + 4u <= PS2_RAM_SIZE) {
+                            WRITE32(outHeightPtr, 0u);
+                        }
+                        if (ctx) ctx->pc = GPR_U32(ctx, 31);
+                        return;
+                    }
+                    GuestFunction orig = FunctionHooks::instance().original(kMeasurePage);
+                    if (orig) {
+                        orig(rdram, ctx, runtime);
+                    }
+                },
+                ReplacementStatus::Native,
+                "Save menu empty/zeroed string freeze guard for measurePage");
+        }
+
         constexpr uint32_t kMeasureText = 0x002B0700u;
         if (runtime.hasFunction(kMeasureText))
         {
@@ -1716,13 +1748,18 @@ namespace godhand
                 "cMessDrawFont_measureText_guard",
                 [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
                     const uint32_t strPtr = GPR_U32(ctx, 5);
-                    if (strPtr == 0u || (strPtr < 0x02000000u && READ16(strPtr) == 0u)) {
+                    // In God Hand MSD encoding, 0x0000 is Bank 0 Glyph #0 (NOT a null terminator).
+                    // Only treat as uninitialized/zeroed memory if 4 consecutive uint16s are zero.
+                    uint64_t head8 = 0;
+                    const bool bad = !rdram || strPtr == 0u || strPtr + 8u > PS2_RAM_SIZE ||
+                                     (std::memcpy(&head8, rdram + strPtr, 8), head8 == 0ull);
+                    if (bad) {
                         const uint32_t outWidthPtr = GPR_U32(ctx, 7);
                         const uint32_t outHeightPtr = GPR_U32(ctx, 8);
-                        if (outWidthPtr != 0u && outWidthPtr < 0x02000000u) {
+                        if (outWidthPtr != 0u && outWidthPtr + 4u <= PS2_RAM_SIZE) {
                             WRITE32(outWidthPtr, 0u);
                         }
-                        if (outHeightPtr != 0u && outHeightPtr < 0x02000000u) {
+                        if (outHeightPtr != 0u && outHeightPtr + 4u <= PS2_RAM_SIZE) {
                             WRITE32(outHeightPtr, 0u);
                         }
                         SET_GPR_S32(ctx, 2, 0);
@@ -1735,7 +1772,7 @@ namespace godhand
                     }
                 },
                 ReplacementStatus::Native,
-                "Save menu empty string freeze guard (Kamite Oct 27)");
+                "Save menu empty/zeroed string freeze guard (preserves Bank 0 glyph 0x0000)");
         }
 
         // Phase 2/3 Quality + Heavy-Scene FPS Hooks (DTX_Destroy and cDvd_CheckWait removed:

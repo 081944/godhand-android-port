@@ -19,6 +19,10 @@ CASE_RE = re.compile(r"^\s*(?:case\s+0x[0-9a-fA-F]+u:|default:)")
 
 # Explicit non-Kamite custom active files (in addition to Kamite f2cbee4b 336 files)
 CUSTOM_NON_KAMITE_FILES = [
+    "func_0031A808_0x31a808.cpp",
+    "func_0031AFE0_0x31afe0.cpp",
+    "cIDBase_trans_0x2aac28.cpp",
+    "cIDBase_setPackedMessData_0x2a9f30.cpp",
     "cMessDrawFont_setEnvInit_0x2af3f8.cpp",
     "func_00123938_0x123938.cpp",
     "func_00125048_0x125048.cpp",
@@ -166,6 +170,11 @@ def extract_file_ops(name: str, lines: list[str]) -> dict:
         s = l.strip()
         if any(s.startswith(tok) for tok in CUSTOM_INCLUDE_TOKENS):
             ops["includes"].append(s)
+
+    for line in lines:
+        branch = re.match(r"\s*const bool (branch_taken_0x[0-9a-f]+) = .*godhand::region::", line)
+        if branch:
+            ops["branch_taken_mods"].append({"var": branch[1], "lines": [line]})
 
     # 2. Extract `if (...) { ... } else { ... }` Kamite/Cheat wrappers
     i = 0

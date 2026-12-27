@@ -21,7 +21,7 @@ static constexpr float kAspect4x3  = 0.93333334f;
 
 static std::atomic<int> s_fpsIdx{0}; // 0 = 30 FPS (Default), 1 = 60 FPS (Experimental)
 static std::atomic<int> s_aspectIdx{2}; // 0 = 16:9, 1 = 4:3, 2 = Full Screen
-static std::atomic<int> s_hudLayoutIdx{0}; // 0 = 16:9 Widescreen (Default), 1 = 4:3 Original
+static std::atomic<int> s_hudLayoutIdx{1}; // 0 = Widescreen Stretch, 1 = 4:3 Centered Original (Default)
 static std::atomic<uint32_t> s_screenWidth{1600u};
 static std::atomic<uint32_t> s_screenHeight{720u};
 
@@ -48,6 +48,30 @@ void setHudLayout(int mode) {
 
 int getHudLayout() {
     return s_hudLayoutIdx.load(std::memory_order_relaxed);
+}
+
+float getHud43ScaleX() {
+    if (s_hudLayoutIdx.load(std::memory_order_relaxed) != 1) {
+        return 1.0f;
+    }
+    const int aspectIdx = s_aspectIdx.load(std::memory_order_relaxed);
+    if (aspectIdx == 1) {
+        // Already 4:3 pillarboxed screen
+        return 1.0f;
+    }
+    float targetAspect = 16.0f / 9.0f;
+    if (aspectIdx == 2) {
+        const uint32_t w = s_screenWidth.load(std::memory_order_relaxed);
+        const uint32_t h = s_screenHeight.load(std::memory_order_relaxed);
+        if (w > 0 && h > 0) {
+            targetAspect = static_cast<float>(w) / static_cast<float>(h);
+        }
+    }
+    if (targetAspect <= (4.0f / 3.0f) + 0.001f) {
+        return 1.0f;
+    }
+    const float scale = (4.0f / 3.0f) / targetAspect;
+    return (scale < 0.35f) ? 0.35f : ((scale > 1.0f) ? 1.0f : scale);
 }
 
 void setScreenDimensions(uint32_t width, uint32_t height) {

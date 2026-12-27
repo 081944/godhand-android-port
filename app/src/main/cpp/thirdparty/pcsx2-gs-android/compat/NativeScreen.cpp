@@ -728,8 +728,10 @@ void pcsx2gs::screen::Movie(const Pcsx2GsScreenOp& op, const uint8_t* pixels, si
 	GSTexture* const rt = picture->m_texture;
 	PC pc = {};
 	pc.picture[0] = static_cast<float>(op.pad & 0xFFFFu) * 0x1p-32f;
-	// its shape (ps2_native_screen.h kScreenMovie): the share of its rows shown, of the picture's width used
-	const float shape = static_cast<float>((op.pad >> 16) & 0x7FFFu) / 0x7FFF, rows = std::max(shape, 0.75f), across = std::min(shape / 0.75f, 1.0f);
+	// its shape (ps2_native_screen.h kScreenMovie): keep full 4:3 vertical rows and pillarbox horizontally by shape
+	const float shape = static_cast<float>((op.pad >> 16) & 0x7FFFu) / 0x7FFF;
+	const float rows = 1.0f;
+	const float across = std::clamp(shape, 0.25f, 1.0f);
 	pc.value[0] = static_cast<float>(w) / (512.0f * picture->m_scale * across);
 	pc.value[1] = static_cast<float>(h) * rows / (448.0f * picture->m_scale);
 	pc.value[2] = 1.0f / static_cast<float>(w);

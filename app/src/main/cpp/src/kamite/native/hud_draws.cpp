@@ -1,5 +1,6 @@
 #include "kamite/native/hud_draws.h"
 
+#include "godhand_patches_mobile.h"
 #include "kamite/native/direct_walk.h"
 #include "kamite/native/draw_list.h"
 #include "kamite/native/effect_draws.h"
@@ -105,6 +106,71 @@ namespace kamite::native::hud_draws
             {
                 state(nullptr);
                 const bool fills = n == 4u && plainRectangle(v, as);
+
+                const float scaleX = fills ? 1.0f : godhand::mobile::getHud43ScaleX();
+                if (scaleX < 0.999f && n > 0u && n <= 64u)
+                {
+                    uint16_t minX = 0xFFFFu, maxX = 0u, minY = 0xFFFFu, maxY = 0u;
+                    for (uint32_t i = 0u; i < n; ++i)
+                    {
+                        if (v[i].x < minX) minX = v[i].x;
+                        if (v[i].x > maxX) maxX = v[i].x;
+                        if (v[i].y < minY) minY = v[i].y;
+                        if (v[i].y > maxY) maxY = v[i].y;
+                    }
+                    const bool fullScreenMask = ((as & 0x10u) == 0u) &&
+                                                (minX <= 0x7040u && maxX >= 0x8FC0u && minY <= 0x7240u && maxY >= 0x8DC0u);
+                    if (!fullScreenMask)
+                    {
+                        // When narrowing a full-width textured 2D menu background (e.g. Pause/Title/Shop/Save)
+                        // into the 4:3 center box, paint pure-black pillarboxes on left & right so the
+                        // underlying 3D sky / framebuffer clear color never bleeds through the sides.
+                        const bool fullWidthMenuBg = ((as & 0x10u) != 0u) &&
+                                                     (minX <= 0x7080u && maxX >= 0x8F80u) &&
+                                                     (maxY > minY && (maxY - minY) >= 0x0C00u);
+                        if (fullWidthMenuBg && screen_draws::g_enabled && gsPcsx2NativeOn())
+                        {
+                            const int32_t leftEdge = std::clamp(static_cast<int32_t>(std::lround(32768.0f + (static_cast<float>(0x7000) - 32768.0f) * scaleX)), 0x7000, 0x8000);
+                            const int32_t rightEdge = std::clamp(static_cast<int32_t>(std::lround(32768.0f + (static_cast<float>(0x9000) - 32768.0f) * scaleX)), 0x8000, 0x9000);
+                            auto emitBlackBar = [&](uint16_t x0, uint16_t x1) {
+                                NativeDrawVertex bar[4]{};
+                                for (int i = 0; i < 4; ++i) {
+                                    bar[i].rgba = 0x80000000u; // opaque black
+                                    bar[i].z = v[0].z;
+                                    bar[i].adc = (i < 2);
+                                }
+                                bar[0].x = x0; bar[0].y = 0x7200u;
+                                bar[1].x = x1; bar[1].y = 0x7200u;
+                                bar[2].x = x0; bar[2].y = 0x8E00u;
+                                bar[3].x = x1; bar[3].y = 0x8E00u;
+                                op(kFill, 4u, 0x44u);
+                                const size_t barAt = ops.size();
+                                ops.resize(barAt + vertexWords(4u));
+                                std::memcpy(ops.data() + barAt, bar, 4u * sizeof(NativeDrawVertex));
+                                ++g_fills;
+                            };
+                            emitBlackBar(0x7000u, static_cast<uint16_t>(leftEdge + 16));
+                            emitBlackBar(static_cast<uint16_t>(rightEdge - 16), 0x9000u);
+                        }
+
+                        op(kStrip, n, as);
+                        gsPrim = as;
+                        const size_t at = ops.size();
+                        ops.resize(at + vertexWords(n));
+                        NativeDrawVertex scaled[64];
+                        for (uint32_t i = 0u; i < n; ++i)
+                        {
+                            scaled[i] = v[i];
+                            const float dx = static_cast<float>(scaled[i].x) - 32768.0f;
+                            const int32_t nx = static_cast<int32_t>(std::lround(32768.0f + dx * scaleX));
+                            scaled[i].x = static_cast<uint16_t>(std::clamp(nx, 0, 65535));
+                        }
+                        std::memcpy(ops.data() + at, scaled, n * sizeof(NativeDrawVertex));
+                        ++g_strips;
+                        return;
+                    }
+                }
+
                 op(fills ? kFill : kStrip, n, fills && (alpha & 0xFFu) == 0x48u ? as | kAdded : as);
                 gsPrim = fills ? ~0u : as;
                 g_fills += fills;

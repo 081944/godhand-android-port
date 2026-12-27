@@ -15,6 +15,7 @@ void setAspectMode(int aspectIdx);
 int getAspectMode();
 void setHudLayout(int mode);
 int getHudLayout();
+float getHud43ScaleX();
 void setScreenDimensions(uint32_t width, uint32_t height);
 void getScreenDimensions(uint32_t* width, uint32_t* height);
 void applyWidescreenHudAndConePatches(uint8_t* rdram, int aspectIdx, int hudLayout);

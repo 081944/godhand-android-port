@@ -4,8 +4,8 @@ plugins {
 
 android {
     namespace = "com.owaissseeee.godhand"
-    compileSdk = 35
-    ndkVersion = "28.2.13676358"
+    compileSdk = 36
+    ndkVersion = "29.0.14206865"
 
     defaultConfig {
         applicationId = "com.owaissseeee.godhand"
@@ -75,7 +75,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1+"
+            version = "3.31.6"
         }
     }
 

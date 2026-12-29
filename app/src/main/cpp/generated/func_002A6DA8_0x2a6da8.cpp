@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include "godhand/region.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_runtime.h"
 #include <ps2_recompiled_functions.h>
@@ -506,7 +507,7 @@ label_2a6f88:
     // 0x2a6f90: 0x14400006  bnez        $v0, . + 4 + (0x6 << 2)
     ctx->pc = 0x2a6f90u;
     {
-        const bool branch_taken_0x2a6f90 = (GPR_U64(ctx, 2) != GPR_U64(ctx, 0));
+        const bool branch_taken_0x2a6f90 = godhand::region::useWesternPad;
         ctx->pc = 0x2A6F94u;
         ctx->in_delay_slot = true;
         ctx->branch_pc = 0x2A6F90u;

@@ -1,4 +1,5 @@
 #include "godhand/frame_patches.h"
+#include "godhand/region.h"
 #include <stdexcept>
 #include "ps2_runtime_macros.h"
 #include "ps2_runtime.h"
@@ -834,7 +835,7 @@ label_145cac:
     SET_GPR_U64(ctx, 3, ((int64_t)GPR_S64(ctx, 6) < (int64_t)GPR_S64(ctx, 5)) ? 1 : 0);
     // 0x145ccc: 0x14800005  bnez        $a0, . + 4 + (0x5 << 2)
     {
-        const bool branch_taken_0x145ccc = (GPR_U64(ctx, 4) != GPR_U64(ctx, 0));
+        const bool branch_taken_0x145ccc = godhand::region::useWesternPad;
         // 0x145cd0: 0x3300a  movz        $a2, $zero, $v1 (Delay Slot)
         if (GPR_U64(ctx, 3) == 0) SET_GPR_VEC(ctx, 6, GPR_VEC(ctx, 0));
         if (branch_taken_0x145ccc) {

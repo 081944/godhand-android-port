@@ -1,4 +1,5 @@
 #include "godhand/frame_patches.h"
+#include "godhand/region.h"
 #include <stdexcept>
 #include "ps2_runtime_macros.h"
 #include "ps2_runtime.h"
@@ -1275,7 +1276,7 @@ label_108f8c:
     // 0x108f90: 0x14400003  bnez        $v0, . + 4 + (0x3 << 2)
     ctx->pc = 0x108F90u;
     {
-        const bool branch_taken_0x108f90 = (GPR_U64(ctx, 2) != GPR_U64(ctx, 0));
+        const bool branch_taken_0x108f90 = godhand::region::useWesternPad;
         ctx->pc = 0x108F94u;
         ctx->in_delay_slot = true;
         ctx->branch_pc = 0x108F90u;

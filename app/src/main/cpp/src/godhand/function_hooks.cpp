@@ -8,6 +8,7 @@
 #include "godhand/module_registry.h"
 #include "godhand/sha256.h"
 #include "cheats_engine.h"
+#include "second_screen_panel.h"
 #include "godhand_patches_mobile.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_save_state.h"
@@ -1465,6 +1466,7 @@ namespace godhand
                         godhand::mobile::applyWidescreenPatch(rdram, godhand::mobile::getAspectMode());
                         godhand::mobile::applyWidescreenHudAndConePatches(rdram, godhand::mobile::getAspectMode(), godhand::mobile::getHudLayout());
                         CheatsEngine::instance().applyFrameCheats(rdram);
+                        godhand::second_screen::onFrameTick(rdram);
                     }
                     if (s_origFlipBuilder)
                         s_origFlipBuilder(rdram, ctx, rt);

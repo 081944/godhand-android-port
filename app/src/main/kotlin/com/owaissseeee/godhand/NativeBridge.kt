@@ -115,5 +115,11 @@ object NativeBridge {
     external fun getMenuDebugInfo(outArray: IntArray)
     external fun setHitboxOverride(screenId: Int, subState: Int, buttonId: Int, x0: Float, y0: Float, x1: Float, y1: Float)
     external fun clearHitboxOverrides()
+
+    // Second-Screen Panel (AYN Thor / dual-screen)
+    const val SECOND_SCREEN_SNAPSHOT_SIZE = 68
+    external fun setSecondScreenActive(active: Boolean)
+    external fun getSecondScreenSnapshot(outArray: IntArray): Boolean
+    external fun getSecondScreenMoveNames(): Array<String>?
 }
 

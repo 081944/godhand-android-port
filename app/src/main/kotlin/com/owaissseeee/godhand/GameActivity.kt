@@ -21,6 +21,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import com.owaissseeee.godhand.ui.SecondScreenManager
 import com.owaissseeee.godhand.ui.SettingsDialog
 import com.owaissseeee.godhand.ui.TouchControllerOverlay
 import kotlin.math.abs
@@ -31,6 +32,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var touchOverlay: TouchControllerOverlay
     private lateinit var hapticController: HapticController
+    private var secondScreenManager: SecondScreenManager? = null
     private var lastGameMotorState: Int = 0
     private var inputManager: InputManager? = null
     private var adpfSession: PerformanceHintManager.Session? = null
@@ -581,6 +583,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             NativeBridge.setPgoExternalDirectory(extPgo.absolutePath)
         } catch (_: Throwable) {}
         settings = SettingsRepository(this)
+        secondScreenManager = SecondScreenManager(this)
         hapticController = HapticController(this).apply {
             updateConfig(
                 settings.vibrationEnabled,
@@ -944,6 +947,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         val ch = android.view.Choreographer.getInstance()
         ch.removeFrameCallback(adpfFrameCallback)
         ch.postFrameCallback(adpfFrameCallback)
+        secondScreenManager?.onResume()
     }
 
     private fun exportPgoProfileToExternal() {
@@ -976,6 +980,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         super.onPause()
+        secondScreenManager?.onPause()
         isActivityPaused = true
         android.view.Choreographer.getInstance().removeFrameCallback(adpfFrameCallback)
         lastGameMotorState = 0
@@ -1014,6 +1019,8 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         super.onDestroy()
+        secondScreenManager?.onDestroy()
+        secondScreenManager = null
         inputManager?.unregisterInputDeviceListener(inputDeviceListener)
         lastGameMotorState = 0
         hapticController.release()

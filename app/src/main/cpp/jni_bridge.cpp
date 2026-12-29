@@ -26,6 +26,7 @@
 #include "src/godhand/function_hooks.h"
 #include "src/godhand/menu_touch_controller.h"
 #include "src/godhand/mod_file_layer.h"
+#include "src/godhand/second_screen_panel.h"
 #include "godhand_patches_mobile.h"
 #include "runtime/gs/gs_pcsx2_backend.h"
 #include "pcsx2gs_api.h"
@@ -1343,6 +1344,49 @@ Java_com_owaissseeee_godhand_NativeBridge_clearHitboxOverrides(
     JNIEnv* /*env*/, jobject /*thiz*/)
 {
     godhand::menu_touch::clearHitboxOverrides();
+}
+
+// -------------------------------------------------------------
+// Second-Screen Panel JNI (AYN Thor / dual-screen handhelds)
+// -------------------------------------------------------------
+JNIEXPORT void JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_setSecondScreenActive(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean active)
+{
+    godhand::second_screen::setActive(active == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_getSecondScreenSnapshot(
+    JNIEnv* env, jobject /*thiz*/, jintArray outArray)
+{
+    if (!outArray) return JNI_FALSE;
+    const jsize len = env->GetArrayLength(outArray);
+    if (len < godhand::second_screen::kSnapshotIntCount) return JNI_FALSE;
+    int32_t buf[godhand::second_screen::kSnapshotIntCount];
+    const bool valid = godhand::second_screen::getSnapshot(buf, godhand::second_screen::kSnapshotIntCount);
+    env->SetIntArrayRegion(outArray, 0, godhand::second_screen::kSnapshotIntCount, buf);
+    return valid ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_getSecondScreenMoveNames(
+    JNIEnv* env, jobject /*thiz*/)
+{
+    std::vector<std::string> names;
+    if (!godhand::second_screen::getMoveNames(names)) {
+        return nullptr;
+    }
+    jclass strCls = env->FindClass("java/lang/String");
+    if (!strCls) return nullptr;
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(names.size()), strCls, nullptr);
+    if (!arr) return nullptr;
+    for (size_t i = 0; i < names.size(); ++i) {
+        jstring s = env->NewStringUTF(names[i].c_str());
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
+        env->DeleteLocalRef(s);
+    }
+    return arr;
 }
 
 static void startStdoutStderrRedirect() {

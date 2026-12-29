@@ -842,9 +842,15 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (hatY < -0.5f) dpad = dpad or settings.resolveMaskForKeyCode(KeyEvent.KEYCODE_DPAD_UP)
             if (hatY > 0.5f) dpad = dpad or settings.resolveMaskForKeyCode(KeyEvent.KEYCODE_DPAD_DOWN)
 
-            // Triggers (supports custom remapping of LT / RT)
-            val lt = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
-            val rt = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
+            // Triggers (supports custom remapping of LT / RT, plus AXIS_BRAKE / AXIS_GAS for handhelds like AYN Thor)
+            val lt = maxOf(
+                event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                event.getAxisValue(MotionEvent.AXIS_BRAKE)
+            )
+            val rt = maxOf(
+                event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                event.getAxisValue(MotionEvent.AXIS_GAS)
+            )
             var trig = 0
             if (lt > 0.5f) trig = trig or settings.resolveMaskForTrigger(isRight = false)
             if (rt > 0.5f) trig = trig or settings.resolveMaskForTrigger(isRight = true)

@@ -2288,12 +2288,20 @@ class SettingsDialog(
                 return true
             }
 
-            override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
-                if (event.getAxisValue(android.view.MotionEvent.AXIS_LTRIGGER) > 0.5f) {
+            override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+                val lt = maxOf(
+                    event.getAxisValue(android.view.MotionEvent.AXIS_LTRIGGER),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_BRAKE)
+                )
+                if (lt > 0.5f) {
                     commitBinding(SettingsRepository.KEYCODE_AXIS_LTRIGGER)
                     return true
                 }
-                if (event.getAxisValue(android.view.MotionEvent.AXIS_RTRIGGER) > 0.5f) {
+                val rt = maxOf(
+                    event.getAxisValue(android.view.MotionEvent.AXIS_RTRIGGER),
+                    event.getAxisValue(android.view.MotionEvent.AXIS_GAS)
+                )
+                if (rt > 0.5f) {
                     commitBinding(SettingsRepository.KEYCODE_AXIS_RTRIGGER)
                     return true
                 }
@@ -2305,7 +2313,7 @@ class SettingsDialog(
                     hatY < -0.5f -> { commitBinding(android.view.KeyEvent.KEYCODE_DPAD_UP); return true }
                     hatY > 0.5f -> { commitBinding(android.view.KeyEvent.KEYCODE_DPAD_DOWN); return true }
                 }
-                return super.onGenericMotionEvent(event)
+                return super.dispatchGenericMotionEvent(event)
             }
         }
 

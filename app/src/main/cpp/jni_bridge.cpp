@@ -475,6 +475,7 @@ Java_com_owaissseeee_godhand_NativeBridge_setGameCacheDirectory(
         if (p) {
             godhand_set_explicit_cache_dir(p);
             godhand_crash_logger_init(p);
+            godhand::second_screen::setCacheDir(p);
 #if defined(GODHAND_PGO_GEN)
             {
                 std::lock_guard<std::mutex> lock(g_pgoMutex);
@@ -1386,6 +1387,37 @@ Java_com_owaissseeee_godhand_NativeBridge_getSecondScreenMoveNames(
         env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
         env->DeleteLocalRef(s);
     }
+    return arr;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_getSecondScreenTexturesMask(
+    JNIEnv* /*env*/, jobject /*thiz*/)
+{
+    return static_cast<jint>(godhand::second_screen::getAvailableTexturesMask());
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_owaissseeee_godhand_NativeBridge_getSecondScreenTexture(
+    JNIEnv* env, jobject /*thiz*/, jstring nameStr, jintArray outDims)
+{
+    if (!nameStr || !outDims || env->GetArrayLength(outDims) < 2) return nullptr;
+    const char* nameChars = env->GetStringUTFChars(nameStr, nullptr);
+    if (!nameChars) return nullptr;
+    std::string name(nameChars);
+    env->ReleaseStringUTFChars(nameStr, nameChars);
+
+    int w = 0, h = 0;
+    std::vector<uint32_t> argb;
+    if (!godhand::second_screen::getDecodedTexture(name, w, h, argb) || w <= 0 || h <= 0) {
+        return nullptr;
+    }
+    jint dims[2] = {w, h};
+    env->SetIntArrayRegion(outDims, 0, 2, dims);
+
+    jintArray arr = env->NewIntArray(static_cast<jsize>(argb.size()));
+    if (!arr) return nullptr;
+    env->SetIntArrayRegion(arr, 0, static_cast<jsize>(argb.size()), reinterpret_cast<const jint*>(argb.data()));
     return arr;
 }
 

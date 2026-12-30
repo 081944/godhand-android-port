@@ -841,6 +841,7 @@ class SettingsDialog(
             settings.controllerMode
         ) { pos ->
             settings.controllerMode = pos
+            onSettingsChanged?.invoke()
         }
 
         addSwitchRow(
@@ -849,6 +850,7 @@ class SettingsDialog(
             settings.autoHideTouchOnGamepad
         ) { checked ->
             settings.autoHideTouchOnGamepad = checked
+            onSettingsChanged?.invoke()
         }
 
         addSwitchRow(

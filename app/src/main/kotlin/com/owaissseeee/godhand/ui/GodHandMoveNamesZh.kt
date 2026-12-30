@@ -8,6 +8,168 @@ import java.util.Locale
  */
 object GodHandMoveNamesZh {
 
+    /**
+     * Exact SLUS-21503 ID-indexed Chinese names for all 114 techniques (0..113).
+     * Works identically on US English, RC9 Chinese, and modded ROMs without depending on RDRAM font encoding.
+     */
+    private val moveNamesById: Array<String> = arrayOf(
+        "左刺拳 1",         // 0: Left Jab 1
+        "左刺拳 2",         // 1: Left Jab 2
+        "左刺拳 3",         // 2: Left Jab 3
+        "音速刺拳 1",       // 3: Mach Speed Jab 1
+        "直拳 1",           // 4: Straight 1
+        "直拳 2",           // 5: Straight 2
+        "直拳 3",           // 6: Straight 3
+        "长直拳 1",         // 7: Long Straight 1
+        "长直拳 2",         // 8: Long Straight 2
+        "长直拳 3",         // 9: Long Straight 3
+        "左勾拳 1",         // 10: Left Hook 1
+        "左勾拳 2",         // 11: Left Hook 2
+        "左勾拳 3",         // 12: Left Hook 3
+        "上勾拳 1",         // 13: Uppercut 1
+        "上勾拳 2",         // 14: Uppercut 2
+        "上勾拳 3",         // 15: Uppercut 3
+        "手刀",             // 16: Chop
+        "回旋肘击 1",       // 17: Elbow Spin 1
+        "回旋肘击 2",       // 18: Elbow Spin 2
+        "回旋肘击 3",       // 19: Elbow Spin 3
+        "快还钱",           // 20: Pay Up
+        "赶紧还钱",         // 21: Really Pay Up
+        "立刻还钱!",        // 22: Pay Up NOW!
+        "霸王巴掌",         // 23: Pimp Hand
+        "霸王耳光",         // 24: Pimp Smack
+        "神之耳光",         // 25: Godly Smack
+        "低踢 1",           // 26: Low Kick 1
+        "低踢 2",           // 27: Low Kick 2
+        "神之低踢",         // 28: Godly Low Kick
+        "右回旋踢 1",       // 29: Right Roundhouse 1
+        "右回旋踢 2",       // 30: Right Roundhouse 2
+        "右回旋踢 3",       // 31: Right Roundhouse 3
+        "左回旋踢",         // 32: Left Roundhouse
+        "回旋反手拳",       // 33: Spinning Backfist
+        "反手拳 1",         // 34: Backfist Strike 1
+        "二连回旋踢",       // 35: Double Spin Kick
+        "骡子后踢",         // 36: Mule Kick
+        "高位侧踢 1",       // 37: High Side Kick 1
+        "翻滚后蹬",         // 38: Rolling Sobat
+        "重摆拳 1",         // 39: Haymaker 1
+        "高踢",             // 40: High Kick
+        "膝撞",             // 41: Knee Strike
+        "高位弹踢",         // 42: High Snap Kick
+        "三连侧踢",         // 43: Triple Side Kick
+        "飞身三连踢",       // 44: Flying Triple
+        "后撤踢",           // 45: Step Back Kick
+        "正义铁拳",         // 46: Fist of Justice
+        "反身扫腿",         // 47: Reverse Sweep
+        "转身回旋踢",       // 48: Back Roundhouse
+        "回旋后蹬",         // 49: Spinning Sobat
+        "空翻踢",           // 50: Somersault
+        "左右连拳",         // 51: One-Two Punch
+        "桶滚飞踢",         // 52: Barrel Roll Kick
+        "达人后蹬",         // 53: Expert Sobat
+        "冲刺后蹬",         // 54: Dashing Sobat
+        "撑地飞踢",         // 55: Hand Plant Kick
+        "高十字踢",         // 56: High Cross Kick
+        "飞膝",             // 57: Flying Knee
+        "旋风肘击",         // 58: Elbow Vortex
+        "前臂猛击 1",       // 59: Forearm Smash 1
+        "碎岩掌",           // 60: Palm Smash
+        "反身地狱踢",       // 61: Reverse Hell Kick
+        "二连弹踢",         // 62: Double Snap Kick
+        "甜蜜连击",         // 63: Sugar Gene Combo
+        "浮蝶步拳",         // 64: Floating Butterfly
+        "毒蜂刺拳",         // 65: Stinging Bee
+        "连环快拳",         // 66: Punch Rush
+        "下巴重击",         // 67: Chin Music
+        "无敌铁拳",         // 68: Invincible Fist
+        "右高膝撞",         // 69: Right High Knee
+        "醉拳旋身",         // 70: Drunken Twist
+        "醉拳 1",           // 71: Drunken Fist 1
+        "醉拳扫腿",         // 72: Drunken Sweep
+        "点脚踢",           // 73: Toe Touch Kick
+        "醉倒击",           // 74: Drunken Fall
+        "踵落",             // 75: Heel Drop
+        "侧身扫击",         // 76: Side Swipe
+        "碎颚拳",           // 77: Chin Rocker
+        "火箭上勾拳",       // 78: Rocket Uppercut
+        "过顶重击",         // 79: Overhead Blow
+        "踏步重拳",         // 80: Stomping Fist
+        "右龙卷拳",         // 81: Right Twister
+        "左龙卷拳",         // 82: Left Twister
+        "半月踢",           // 83: Half Moon Kick
+        "破防拳 1",         // 84: Guard Breaker 1
+        "蓄力拳 1",         // 85: Charged Punch 1
+        "短上勾拳 1",       // 86: Short Uppercut 1
+        "短上勾拳 2",       // 87: Short Uppercut 2
+        "短上勾拳 3",       // 88: Short Uppercut 3
+        "右勾拳 1",         // 89: Right Hook 1
+        "右勾拳 2",         // 90: Right Hook 2
+        "右勾拳 3",         // 91: Right Hook 3
+        "老奶奶巴掌",       // 92: Granny Smacker
+        "好人爆裂拳",       // 93: Yes Man Kablaam
+        "神之刺拳",         // 94: Jab Of God
+        "神之直拳",         // 95: Godly Straight
+        "神之勾拳",         // 96: God Hook
+        "神之上勾拳",       // 97: God Uppercut
+        "神之手刀",         // 98: Godly Chop
+        "神之铁拳",         // 99: Fist of God
+        "高位侧踢 2",       // 100: High Side Kick 2
+        "高位侧踢 3",       // 101: High Side Kick 3
+        "音速刺拳 2",       // 102: Mach Speed Jab 2
+        "前臂猛击 2",       // 103: Forearm Smash 2
+        "重摆拳 2",         // 104: Haymaker 2
+        "神之重摆拳",       // 105: Haymaker of God
+        "破防拳 2",         // 106: Guard Breaker 2
+        "神之破防",         // 107: God Breaker
+        "反手拳 2",         // 108: Backfist Strike 2
+        "醉拳 2",           // 109: Drunken Fist 2
+        "蓄力拳 2",         // 110: Charged Punch 2
+        "蓄力拳 3",         // 111: Charged Punch 3
+        "蓄力拳 4",         // 112: Charged Punch 4
+        "神之蓄力拳"        // 113: God Charged Punch
+    )
+
+    /**
+     * Exact SLUS-21503 ID-indexed Chinese names for all 31 God Roulette moves (0..30).
+     */
+    private val wheelNamesById: Array<String> = arrayOf(
+        "神力充能",         // 0: GOD CHARGE
+        "神圣重击",         // 1: DIVINE SMASH
+        "神之践踏",         // 2: GOD STOMP
+        "神之炸弹",         // 3: LA BOMBA
+        "雏菊斩",           // 4: DAISY CUTTER
+        "神龙飞踢",         // 5: DRAGON KICK
+        "少林气功波",       // 6: SHAOLIN BLAST
+        "碎蛋踢",           // 7: BALL BUSTER
+        "禅意复苏",         // 8: ZEN REVIVAL
+        "开悟",             // 9: ENLIGHTENMENT
+        "百裂拳",           // 10: 100 FISTS
+        "平底锅重击",       // 11: DEAD PAN
+        "新月斩踢",         // 12: CRESCENT KICK
+        "断头蹴",           // 13: HEAD SLICER
+        "冲击波",           // 14: SHOCKWAVE
+        "下跪求饶",         // 15: GROVEL
+        "寸劲",             // 16: ONE INCH PUNCH
+        "神之本垒打",       // 17: HOME RUN GOD
+        "功夫桑巴",         // 18: KUNG FU SAMBA
+        "功夫探戈",         // 19: KUNG FU TANGO
+        "眩晕重击",         // 20: DISCOMBOBULATOR
+        "踩脸连踏",         // 21: FACE RUNNER
+        "台风旋踢",         // 22: TYPHOON KICK
+        "暴投重击",         // 23: WILD PITCH
+        "双少林气功波",     // 24: DOUBLE SHAOLIN
+        "锁链猛拽",         // 25: CHAIN YANKER
+        "神圣重击 2",       // 26: DIVINE SMASH 2
+        "神之践踏 2",       // 27: GOD STOMP 2
+        "神之炸弹 2",       // 28: LA BOMBA 2
+        "冲击波 2",         // 29: SHOCKWAVE 2
+        "神之灵魂"          // 30: SPIRIT OF GOD
+    )
+
+    fun byMoveId(moveId: Int): String? = moveNamesById.getOrNull(moveId)
+
+    fun byWheelMoveId(wheelMoveId: Int): String? = wheelNamesById.getOrNull(wheelMoveId)
+
     private val zhMap: Map<String, String> = mapOf(
         // --- Core Punches & Jabs ---
         "jab" to "刺拳",

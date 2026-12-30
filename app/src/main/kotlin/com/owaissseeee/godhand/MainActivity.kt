@@ -40,6 +40,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var settings: SettingsRepository
 
     private var isoPromptDialog: Dialog? = null
+    private var storagePermissionDialog: Dialog? = null
+    private var waitingForStoragePermission = false
+    private var skippedStoragePermission = false
     private var progressDialog: Dialog? = null
     private var progressDialogBar: ProgressBar? = null
     private var progressDialogLabel: TextView? = null
@@ -396,6 +399,20 @@ class MainActivity : ComponentActivity() {
         updateBottomBadge()
 
         // Direct boot into game when data is ready (skip launcher screen)
+        if (needsAllFilesAccess()) {
+            showStoragePermissionDialog()
+        } else {
+            continueStartupAfterPermission()
+        }
+    }
+
+    private fun needsAllFilesAccess(): Boolean {
+        return !skippedStoragePermission &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            !Environment.isExternalStorageManager()
+    }
+
+    private fun continueStartupAfterPermission() {
         if (!processor.isCacheReady()) {
             showIsoPromptDialog()
         } else if (!isShaderCacheReady()) {
@@ -407,6 +424,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun showStoragePermissionDialog() {
+        if (isFinishing || isDestroyed) return
+        if (storagePermissionDialog?.isShowing == true) return
+        isoPromptDialog?.dismiss()
+        isoPromptDialog = null
+
+        val dlg = android.app.AlertDialog.Builder(this)
+            .setTitle("需要“所有文件访问权限”")
+            .setMessage("授予权限后可直接读取 /sdcard/Games/GodHand/ 中的游戏资源、Mod 与存档，无需重新选择 ISO。")
+            .setCancelable(false)
+            .setPositiveButton("前往授权") { _, _ ->
+                waitingForStoragePermission = true
+                try {
+                    val intent = Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    try {
+                        startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    } catch (_: Exception) {
+                        skippedStoragePermission = true
+                        continueStartupAfterPermission()
+                    }
+                }
+            }
+            .setNegativeButton("暂不授权") { _, _ ->
+                skippedStoragePermission = true
+                continueStartupAfterPermission()
+            }
+            .create()
+        storagePermissionDialog = dlg
+        dlg.show()
+    }
+
     override fun onResume() {
         super.onResume()
         hideSystemUI()
@@ -414,10 +466,36 @@ class MainActivity : ComponentActivity() {
         if (GodHandCrashHelper.syncOsExitReasons(this)) {
             Toast.makeText(this, "Game crashed/exited unexpectedly — see Settings > Logs", Toast.LENGTH_LONG).show()
         }
+
+        // If All Files Access was just granted, re-bind cache directory to /sdcard/Games/GodHand/game
+        val hasExternalNow = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+        if (hasExternalNow && (waitingForStoragePermission || processor.cacheDir.absolutePath != File(GodHandPaths.EXTERNAL_ROOT, "game").absolutePath)) {
+            waitingForStoragePermission = false
+            storagePermissionDialog?.dismiss()
+            storagePermissionDialog = null
+            isoPromptDialog?.dismiss()
+            isoPromptDialog = null
+            processor = IsoCacheProcessor(this)
+            processor.ensureResourcesCopied()
+            NativeBridge.setGameCacheDirectory(processor.cacheDir.absolutePath)
+            loadCustomArtworkIfAvailable()
+            updateBottomBadge()
+            if (!launchedGameDirectly && !isProcessingIso) {
+                continueStartupAfterPermission()
+                return
+            }
+        } else if (waitingForStoragePermission) {
+            waitingForStoragePermission = false
+            if (needsAllFilesAccess()) {
+                showStoragePermissionDialog()
+                return
+            }
+        }
+
         loadCustomArtworkIfAvailable()
         val ready = processor.isCacheReady() && isShaderCacheReady()
         binding.btnMenuPlay.isEnabled = true
-        if (!ready && !processor.isCacheReady() && !isProcessingIso) {
+        if (!needsAllFilesAccess() && !ready && !processor.isCacheReady() && !isProcessingIso) {
             if (isoPromptDialog == null || !isoPromptDialog!!.isShowing) {
                 showIsoPromptDialog()
             }

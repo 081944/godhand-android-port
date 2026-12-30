@@ -38,8 +38,17 @@ constexpr int kSnapshotIntCount = 36 + kMaxRadarMarks; // 68
 
 void setActive(bool active);
 bool isActive();
+void setCacheDir(const std::string& cacheDir);
 void onFrameTick(const uint8_t* rdram);
 bool getSnapshot(int32_t* outInts, int maxInts);
 bool getMoveNames(std::vector<std::string>& outNames);
+
+// Authentic PS2 game textures decoded directly from RDRAM and _DATA.AFS (matching ARMSX2 GodHand.cpp).
+// Bitmask bits:
+//   0: numbers   1: die       2: buttons   3: ring     4: radar
+//   5: skulls    6: skulls2   7: gold      8: level    9: orbs
+//  10: roulette 11: techniques
+uint32_t getAvailableTexturesMask();
+bool getDecodedTexture(const std::string& name, int& outWidth, int& outHeight, std::vector<uint32_t>& outArgb);
 
 } // namespace godhand::second_screen

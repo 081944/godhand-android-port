@@ -121,5 +121,7 @@ object NativeBridge {
     external fun setSecondScreenActive(active: Boolean)
     external fun getSecondScreenSnapshot(outArray: IntArray): Boolean
     external fun getSecondScreenMoveNames(): Array<String>?
+    external fun getSecondScreenTexturesMask(): Int
+    external fun getSecondScreenTexture(name: String, outDims: IntArray): IntArray?
 }
 

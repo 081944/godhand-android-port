@@ -3,6 +3,7 @@ package com.owaissseeee.godhand.ui
 import android.app.Activity
 import android.app.Presentation
 import android.content.Context
+import android.graphics.Bitmap
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
@@ -15,9 +16,13 @@ import com.owaissseeee.godhand.NativeBridge
 
 /**
  * Manages the God Hand second-screen Presentation on dual-screen Android handhelds (e.g. AYN Thor).
- * Automatically attaches when a secondary display is available and detaches when backgrounded/destroyed.
+ * Automatically attaches when a secondary display is available, streams authentic PS2 HUD textures
+ * decoded from RDRAM & _DATA.AFS, and detaches when backgrounded/destroyed.
  */
-class SecondScreenManager(private val activity: Activity) {
+class SecondScreenManager(
+    private val activity: Activity,
+    private val onActionMaskChanged: (Int) -> Unit = {}
+) {
 
     private val handler = Handler(Looper.getMainLooper())
     private val displayManager: DisplayManager? =
@@ -27,8 +32,10 @@ class SecondScreenManager(private val activity: Activity) {
     private var panelView: GodHandSecondScreenView? = null
     private var isForeground = false
     private var listenerRegistered = false
+    private var loadedTextureMask = 0
 
     private val snapshotBuf = IntArray(NativeBridge.SECOND_SCREEN_SNAPSHOT_SIZE)
+    private val texDimsBuf = IntArray(2)
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = refresh()
@@ -42,6 +49,7 @@ class SecondScreenManager(private val activity: Activity) {
             if (!isForeground || presentation?.isShowing != true || view == null) return
 
             try {
+                syncTextures(view)
                 val valid = NativeBridge.getSecondScreenSnapshot(snapshotBuf)
                 if (!view.hasMoveNames() && snapshotBuf[13] != 0) {
                     NativeBridge.getSecondScreenMoveNames()?.let { names ->
@@ -54,6 +62,27 @@ class SecondScreenManager(private val activity: Activity) {
             }
 
             handler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
+
+    private fun syncTextures(view: GodHandSecondScreenView) {
+        if (loadedTextureMask == ALL_TEXTURES_MASK) return
+        val availableMask = NativeBridge.getSecondScreenTexturesMask()
+        val newlyReady = availableMask and loadedTextureMask.inv()
+        if (newlyReady == 0) return
+
+        for (i in TEXTURE_NAMES.indices) {
+            val bit = 1 shl i
+            if ((newlyReady and bit) == 0) continue
+            val name = TEXTURE_NAMES[i]
+            val pixels = NativeBridge.getSecondScreenTexture(name, texDimsBuf)
+            val w = texDimsBuf[0]
+            val h = texDimsBuf[1]
+            if (pixels != null && w > 0 && h > 0 && pixels.size >= w * h) {
+                val bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+                view.addRawTexture(name, bmp)
+                loadedTextureMask = loadedTextureMask or bit
+            }
         }
     }
 
@@ -133,11 +162,12 @@ class SecondScreenManager(private val activity: Activity) {
         }
         detach()
         try {
-            val view = GodHandSecondScreenView(activity)
+            val view = GodHandSecondScreenView(activity, onActionMaskChanged)
             val pres = GodHandPresentation(activity, target, view)
             pres.show()
             panelView = view
             presentation = pres
+            loadedTextureMask = 0
             NativeBridge.setSecondScreenActive(true)
             handler.removeCallbacks(pollRunnable)
             handler.post(pollRunnable)
@@ -150,6 +180,7 @@ class SecondScreenManager(private val activity: Activity) {
 
     private fun detach() {
         handler.removeCallbacks(pollRunnable)
+        onActionMaskChanged(0)
         NativeBridge.setSecondScreenActive(false)
         try {
             presentation?.dismiss()
@@ -157,6 +188,7 @@ class SecondScreenManager(private val activity: Activity) {
         }
         presentation = null
         panelView = null
+        loadedTextureMask = 0
     }
 
     private class GodHandPresentation(
@@ -176,5 +208,21 @@ class SecondScreenManager(private val activity: Activity) {
     companion object {
         private const val TAG = "GodHandSecondScreen"
         private const val POLL_INTERVAL_MS = 50L
+        private const val ALL_TEXTURES_MASK = (1 shl 12) - 1
+
+        private val TEXTURE_NAMES = arrayOf(
+            "numbers",    // bit 0
+            "die",        // bit 1
+            "buttons",    // bit 2
+            "ring",       // bit 3
+            "radar",      // bit 4
+            "skulls",     // bit 5
+            "skulls2",    // bit 6
+            "gold",       // bit 7
+            "level",      // bit 8
+            "orbs",       // bit 9
+            "roulette",   // bit 10
+            "techniques"  // bit 11
+        )
     }
 }

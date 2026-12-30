@@ -583,7 +583,15 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             NativeBridge.setPgoExternalDirectory(extPgo.absolutePath)
         } catch (_: Throwable) {}
         settings = SettingsRepository(this)
-        secondScreenManager = SecondScreenManager(this)
+        secondScreenManager = SecondScreenManager(this) { mask ->
+            if (secondScreenPadMask != mask) {
+                secondScreenPadMask = mask
+                NativeBridge.updatePadState(
+                    physicalPadMask or secondScreenPadMask,
+                    physicalLx, physicalLy, physicalRx, physicalRy
+                )
+            }
+        }
         hapticController = HapticController(this).apply {
             updateConfig(
                 settings.vibrationEnabled,
@@ -863,7 +871,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             val combinedMask = physicalDigitalMask or physicalHatMask or physicalTriggerMask
             physicalPadMask = combinedMask
 
-            NativeBridge.updatePadState(combinedMask, physicalLx, physicalLy, physicalRx, physicalRy)
+            NativeBridge.updatePadState(combinedMask or secondScreenPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
             return true
         }
         return super.onGenericMotionEvent(event)
@@ -872,6 +880,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var physicalDigitalMask = 0
     private var physicalHatMask = 0
     private var physicalTriggerMask = 0
+    private var secondScreenPadMask = 0
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -891,7 +900,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (mask != 0) {
                 physicalDigitalMask = physicalDigitalMask or mask
                 physicalPadMask = physicalDigitalMask or physicalHatMask or physicalTriggerMask
-                NativeBridge.updatePadState(physicalPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
+                NativeBridge.updatePadState(physicalPadMask or secondScreenPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
                 return true
             }
         }
@@ -912,7 +921,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (mask != 0) {
                 physicalDigitalMask = physicalDigitalMask and mask.inv()
                 physicalPadMask = physicalDigitalMask or physicalHatMask or physicalTriggerMask
-                NativeBridge.updatePadState(physicalPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
+                NativeBridge.updatePadState(physicalPadMask or secondScreenPadMask, physicalLx, physicalLy, physicalRx, physicalRy)
                 return true
             }
         }
@@ -980,6 +989,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         super.onPause()
+        secondScreenPadMask = 0
         secondScreenManager?.onPause()
         isActivityPaused = true
         android.view.Choreographer.getInstance().removeFrameCallback(adpfFrameCallback)
@@ -1063,24 +1073,6 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun findSuBinaryPath(): String? {
-        val paths = arrayOf(
-            "/system/bin/su",
-            "/system/xbin/su",
-            "/sbin/su",
-            "/data/adb/magisk/su",
-            "/data/adb/ksu/bin/su",
-            "/data/adb/ap/bin/su",
-            "/debug_ramdisk/su"
-        )
-        for (p in paths) {
-            try {
-                if (java.io.File(p).exists()) return p
-            } catch (_: Throwable) {}
-        }
-        return null
-    }
-
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
@@ -1152,29 +1144,6 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback {
             holder.surface, width, height,
             rendererIdx, resolutionIdx, aspectIdx, fpsIdx, frameskipIdx
         )
-        kotlin.concurrent.thread(name = "RootAffinityOptimizer", isDaemon = true) {
-            try {
-                Thread.sleep(1500)
-                val suPath = findSuBinaryPath() ?: return@thread
-
-                val tids = NativeBridge.getPerformanceThreadIds()
-                val cmdBuilder = StringBuilder()
-                cmdBuilder.append("for c in /sys/devices/system/cpu/cpu[0-9]*; do ")
-                cmdBuilder.append("echo performance > " + '$' + "c/cpufreq/scaling_governor 2>/dev/null; ")
-                cmdBuilder.append("cat " + '$' + "c/cpufreq/cpuinfo_max_freq > " + '$' + "c/cpufreq/scaling_min_freq 2>/dev/null; ")
-                cmdBuilder.append("done; ")
-                cmdBuilder.append("echo 0 > /proc/ppm/enabled 2>/dev/null; ")
-                cmdBuilder.append("echo 0 > /proc/gpufreq/gpufreq_opp_freq 2>/dev/null; ")
-                cmdBuilder.append("echo " + android.os.Process.myPid() + " > /dev/cpuset/top-app/tasks 2>/dev/null; ")
-
-                val p = Runtime.getRuntime().exec(arrayOf(suPath, "-c", cmdBuilder.toString()))
-                p.waitFor()
-                NativeBridge.reassertThreadAffinities()
-                android.util.Log.i("GodHandAffinity", "Root performance governor, PPM bypass & topology-aware thread affinity locked via " + suPath + " (threads: " + tids.size + ")")
-            } catch (e: Exception) {
-                android.util.Log.w("GodHandAffinity", "Root affinity enforcement skipped: " + e.message)
-            }
-        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
